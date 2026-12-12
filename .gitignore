@@ -1,0 +1,7 @@
+/lib/
+/bin/
+/.shards/
+/docs/
+*.dwarf
+*.dSYM
+.DS_Store
