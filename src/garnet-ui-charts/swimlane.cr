@@ -499,24 +499,21 @@ module Garnet::UI::Charts
       desc = item.description
       return unless desc && !desc.empty?
 
-      pad = 10.0
-      tip_w = {275.0, card_w - 20.0}.min
-      text_w = (tip_w - pad * 2.0).to_f32
-      _bw, body_h = PaintHelpers.measure_wrapped(desc, text_w, @sans, 10.5_f32)
-      header_h = 18.0
-      tip_h = pad + header_h + 7.0 + body_h.to_f64 + pad
-
-      # Anchor below the hovered legend item, clamped inside card bounds
-      anchor_cx = hit[0] + hit[2] * 0.5
-      tx = (anchor_cx - tip_w * 0.5).clamp(10.0, {card_w - tip_w - 10.0, 10.0}.max)
-      ty = (hit[1] + hit[3] + 6.0).clamp(8.0, {card_h - tip_h - 8.0, 8.0}.max)
-
-      PaintHelpers.fill_rect(canvas, tx, ty, tip_w, tip_h, @palette.tooltip_bg)
-      PaintHelpers.stroke_rect(canvas, tx, ty, tip_w, tip_h, @palette.border, 1.0)
-      PaintHelpers.fill_circle(canvas, tx + pad + 4.0, ty + pad + 7.0, 4.0, item.color)
-      PaintHelpers.paint_text(canvas, item.label, tx + pad + 14.0, ty + pad, tip_w - pad * 2.0 - 14.0, @family, 11.0_f32, @palette.text)
-      PaintHelpers.fill_rect(canvas, tx + pad, ty + pad + header_h + 2.0, tip_w - pad * 2.0, 1.0, @palette.border)
-      PaintHelpers.paint_wrapped_text(canvas, desc, tx + pad, ty + pad + header_h + 7.0, text_w, @sans, 10.5_f32, @palette.muted)
+      HoverPopover.paint_on_canvas(
+        canvas,
+        hit[0] + hit[2] * 0.5, hit[1] + hit[3],
+        4.0, 4.0, card_w - 4.0, card_h - 4.0,
+        title: item.label,
+        accent: item.color,
+        palette: @palette,
+        sans: @sans,
+        bold: @family,
+        mono: @mono,
+        description: desc,
+        min_width: 220.0,
+        max_width: 276.0,
+        prefer_below: true,
+      )
     end
 
     private def format_duration_ns(ns : Float64) : String

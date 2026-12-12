@@ -43,6 +43,7 @@ module Garnet::UI::Charts
     getter backdrop_blur : Graphics::BackdropBlur?
 
     @family : Text::FontFamily
+    @sans : Text::FontFamily
     @mono : Text::FontFamily
     @series = [] of Series
     @timestamps_ms : Array(Int64)? = nil
@@ -55,6 +56,7 @@ module Garnet::UI::Charts
       @title : String,
       @family : Text::FontFamily,
       *,
+      sans : Text::FontFamily? = nil,
       mono : Text::FontFamily? = nil,
       @unit : String = "",
       @min_ceiling : Float64 = 10.0,
@@ -65,6 +67,7 @@ module Garnet::UI::Charts
       height : Float32 = 190_f32,
       test_id : String? = nil,
     )
+      @sans = sans || @family
       @mono = mono || @family
       @entity = Widgets.panel(Style.new(
         layout: L::Style.new(grow: 1_f32, min_width: 240_f32, height: L::Length.points(height), shrink: 0_f32),
@@ -309,28 +312,33 @@ module Garnet::UI::Charts
 
           PaintHelpers.fill_rect(canvas, cx - 0.5, pad_t, 1.0, ph, @palette.crosshair)
 
-          # Highlight dots & build readout lines
-          lines = [] of Tuple(String, Garnet::Color)
-          lines << {age_line, @palette.muted} if age_line
+          # Highlight dots & build structured HoverPopover-style readout
+          rows = [] of HoverRow
           @series.each do |s|
             if idx < s.values.size
               v = s.values[idx]
               cy = pad_t + ph - (v.clamp(0.0, max_v) / max_v) * ph
               PaintHelpers.fill_circle(canvas, cx, cy, 3.5, s.color)
-              lines << {"#{s.name}: #{PaintHelpers.format_number(v)}#{@unit}", s.color}
+              rows << HoverRow.new(s.color, s.name, "#{PaintHelpers.format_number(v)}#{@unit}", line_swatch: true)
             end
           end
 
-          unless lines.empty?
-            tip_w = 136.0
-            tip_h = 10.0 + lines.size * 15.0
-            tx = cx + 10.0 + tip_w > plot_r - 6.0 ? (cx - tip_w - 10.0) : (cx + 10.0)
-            ty = pad_t + 6.0
-            PaintHelpers.fill_rect(canvas, tx, ty, tip_w, tip_h, @palette.tooltip_bg)
-            PaintHelpers.stroke_rect(canvas, tx, ty, tip_w, tip_h, @palette.border, 1.0)
-            lines.each_with_index do |(txt, col), li|
-              PaintHelpers.paint_text(canvas, txt, tx + 7.0, ty + 5.0 + li * 15.0, tip_w - 14.0, @mono, 10.0_f32, col)
-            end
+          unless rows.empty?
+            HoverPopover.paint_on_canvas(
+              canvas,
+              cx, pad_t + 6.0,
+              plot_l, pad_t, plot_r, h - 6.0,
+              title: @title,
+              accent: @series.first?.try(&.color) || @palette.cyan,
+              palette: @palette,
+              sans: @sans,
+              bold: @family,
+              mono: @mono,
+              subtitle: age_line,
+              rows: rows,
+              min_width: 158.0,
+              max_width: 240.0,
+            )
           end
         end
       end

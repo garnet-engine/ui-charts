@@ -18,11 +18,21 @@ module Garnet::UI::Charts
     tip_title : String? = nil,
     tip_subtitle : String? = nil,
     tip_rows : Array(HoverRow) = [] of HoverRow,
-    tip_lines : Array(String) = [] of String do
+    tip_lines : Array(String) = [] of String,
+    baseline_ratio : Float32 = 0_f32,
+    active : Bool = true,
+    hot : Bool = false,
+    stalled : Bool = false do
     def end_ms : Float64
       start_ms + duration_ms
     end
   end
+
+  # One global vertical overlay curtain drawn across all tracks (e.g. GC STW pause).
+  record FlameBand,
+    start_ms : Float64,
+    end_ms : Float64,
+    color : Garnet::Color
 
   # One collapsible, selectable horizontal track on `FlameTimeline`.
   record FlameTrack,
@@ -61,8 +71,14 @@ module Garnet::UI::Charts
     MIN_ZOOM              =    1.0
     MAX_ZOOM              = 5000.0
 
+    RULER_BLUR            = Graphics::BackdropBlur.new(5.0_f32)
+    DIM_FADE_IN_SEC       = 0.14_f32
+    DIM_FADE_OUT_SEC      = 0.18_f32
+    DIM_EXIT_GRACE_SEC    = 0.055_f32
+
     property tracks = [] of FlameTrack
     property flows = [] of FlameFlow
+    property overlay_bands = [] of FlameBand
     property span_ms : Float64 = 0.0
     property empty_message : String = "No timeline spans recorded."
     property collapsed_tracks = Set(String).new
@@ -70,6 +86,7 @@ module Garnet::UI::Charts
     property hovered_track_id : String? = nil
     property selected_span : FlameSpan? = nil
     property hovered_span : FlameSpan? = nil
+    property scroll_y_provider : Proc(Float32)? = nil
     property palette : Palette
     property sans : Garnet::Text::FontFamily
     property bold : Garnet::Text::FontFamily
@@ -91,7 +108,13 @@ module Garnet::UI::Charts
     @span_y_mid = {} of UInt64 => Float32
     @focused_roles = {} of UInt64 => Symbol
     @focused_flows = [] of Tuple(FlameFlow, Symbol, FlameSpan?)
-    @dim_unlinked = false
+    @fade_roles = {} of UInt64 => Symbol
+    @dim_progress : Float32 = 0_f32
+    @dim_amount : Float32 = 0_f32
+    @dim_step : UInt8 = 0_u8
+    @last_focus_time : Time::Instant = Time.instant
+    @last_draw_time : Time::Instant? = nil
+    @span_grad_cache = {} of Tuple(Garnet::Color, UInt8, UInt8, Bool) => Graphics::LinearGradient
     @pointer_down = false
     @dragging = false
     @down_span : FlameSpan? = nil
@@ -100,7 +123,9 @@ module Garnet::UI::Charts
     @drag_start_x : Float32 = 0_f32
     @drag_start_pan : Float64 = 0.0
     @last_width : Float32 = 800_f32
+    @last_height : Float32 = 220_f32
     @last_local_x : Float32? = nil
+    @sticky_ruler_y : Float32 = 0_f32
     @interaction : Garnet::UI::Interaction? = nil
     @hover_x : Float32 = 0_f32
     @hover_y : Float32 = 0_f32
@@ -225,6 +250,7 @@ module Garnet::UI::Charts
       entity << Garnet::UI::Bounds.new unless entity[Garnet::UI::Bounds]?
       entity << Garnet::UI::ContentPaint.new do |canvas, width, height|
         @last_width = width if width > 1_f32
+        @last_height = height if height > 1_f32
         draw(canvas, width, height)
       end
       entity << Garnet::UI::WheelHandler.event do |wheel|
@@ -268,8 +294,14 @@ module Garnet::UI::Charts
       lines = sp.tip_lines.dup
       in_cnt = 0
       out_cnt = 0
-      @focused_flows.each do |(_fl, dir, _peer)|
-        dir == :incoming ? (in_cnt += 1) : (out_cnt += 1)
+      if sp.linkable && !@flows.empty?
+        @flows.each do |fl|
+          if fl.to_track == sp.track_id && fl.to_ms >= sp.start_ms - 0.15 && fl.to_ms <= sp.start_ms + 0.15
+            in_cnt += 1
+          elsif fl.from_track == sp.track_id && fl.from_ms >= sp.start_ms - 0.05 && fl.from_ms <= sp.end_ms + 0.05
+            out_cnt += 1
+          end
+        end
       end
       if in_cnt > 0
         rows << HoverRow.new(@palette.cyan, "Incoming flows", in_cnt.to_s, line_swatch: true)
@@ -289,19 +321,26 @@ module Garnet::UI::Charts
       )
     end
 
+    private def in_sticky_ruler?(y : Float32) : Bool
+      y >= @sticky_ruler_y && y <= @sticky_ruler_y + RULER_HEIGHT
+    end
+
     private def hit_test_span(x : Float32, y : Float32) : FlameSpan?
+      return nil if in_sticky_ruler?(y)
       @hits.reverse_each do |b|
         return b.span if x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height
       end
     end
 
     private def hit_test_toggle(x : Float32, y : Float32) : String?
+      return nil if in_sticky_ruler?(y)
       @toggle_hits.reverse_each do |b|
         return b.track_id if x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height
       end
     end
 
     private def hit_test_header(x : Float32, y : Float32) : String?
+      return nil if in_sticky_ruler?(y)
       @header_hits.reverse_each do |b|
         return b.track_id if x >= b.x && x <= b.x + b.width && y >= b.y && y <= b.y + b.height
       end
@@ -371,8 +410,9 @@ module Garnet::UI::Charts
       end
 
       event.defer do
-        @selected_span = span
-        @on_select_span.try &.call(span)
+        next_span = (span && @selected_span.try(&.id) == span.id) ? nil : span
+        @selected_span = next_span
+        @on_select_span.try &.call(next_span)
       end
     end
 
@@ -395,64 +435,144 @@ module Garnet::UI::Charts
 
       bg = dark? ? Palette.rgb(0x0b0f17) : @palette.surface_inner
       PaintHelpers.fill_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, bg)
-      PaintHelpers.stroke_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, @palette.border, 1.0)
       return if width <= 24_f32
 
       track_x = 1_f32
       track_w = width - 2_f32
-      draw_ruler(canvas, track_x, track_w, height)
+      draw_ruler_grid(canvas, track_x, track_w, height)
 
       if @tracks.empty?
+        draw_sticky_ruler(canvas, track_x, track_w, height)
         PaintHelpers.paint_text(canvas, @empty_message,
           16.0, (RULER_HEIGHT + 24_f32).to_f64, (width - 32_f32).to_f64, @sans, 12_f32, @palette.muted)
+        PaintHelpers.stroke_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, @palette.border, 1.0)
         return
       end
 
+      vis_start = @pan_ms
+      vis_dur = visible_duration_ms
       cursor_y = RULER_HEIGHT + 2_f32
+      tracks_top = cursor_y
       @tracks.each_with_index do |track, idx|
         lh = track_height(track)
         @track_y_mid[track.id] = track_collapsed?(track.id) ? (cursor_y + lh * 0.5_f32) : (cursor_y + HEADER_ROW_HEIGHT + SUB_ROW_HEIGHT * 0.5_f32 + 2_f32)
+        active_pct, has_hot = compute_track_activity(track, vis_start, vis_dur)
         draw_track_body(canvas, track, idx, track_x, cursor_y, track_w, lh)
-        draw_track_header(canvas, track, track_x, cursor_y, track_w, lh)
+        draw_track_header(canvas, track, track_x, cursor_y, track_w, lh, active_pct, has_hot)
         cursor_y += lh + LANE_GAP
       end
 
+      # Global vertical overlay curtains (e.g. GC Stop-The-World pauses across all threads)
+      draw_overlay_bands(canvas, track_x, tracks_top, track_w, (cursor_y - tracks_top).clamp(0_f32, height)) unless @overlay_bands.empty?
+
       # Render directional causal flows for the hovered (or selected) span on top
       draw_focused_flows(canvas, track_x, track_w) unless @focused_flows.empty?
+
+      # Sticky frosted-glass time ruler floats cleanly above scrolled tracks
+      draw_sticky_ruler(canvas, track_x, track_w, height)
+
       draw_scrollbar(canvas, track_x, track_w, height) if @zoom > 1.001
+      PaintHelpers.stroke_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, @palette.border, 1.0)
+    end
+
+    private def compute_track_activity(track : FlameTrack, vis_start : Float64, vis_dur : Float64) : Tuple(Float64, Bool)
+      return {0.0, false} if vis_dur <= 0.0
+      vis_end = vis_start + vis_dur
+      active_ms = 0.0
+      has_hot = false
+      track.spans.each do |sp|
+        next unless sp.active && sp.depth == 0
+        next if sp.end_ms <= vis_start || sp.start_ms >= vis_end
+        s = sp.start_ms > vis_start ? sp.start_ms : vis_start
+        e = sp.end_ms < vis_end ? sp.end_ms : vis_end
+        active_ms += (e - s) if e > s
+        has_hot = true if sp.hot
+      end
+      {(active_ms / vis_dur * 100.0).clamp(0.0, 100.0), has_hot}
+    end
+
+    private def format_active_pct(pct : Float64) : String
+      if pct >= 10.0
+        "#{pct.round(0).to_i}%"
+      elsif pct >= 0.1
+        "#{pct.round(1)}%"
+      elsif pct > 0.0
+        "<0.1%"
+      else
+        "0%"
+      end
+    end
+
+    private def draw_overlay_bands(canvas : Graphics::Recorder, track_x : Float32, top_y : Float32,
+                                   track_w : Float32, total_h : Float32) : Nil
+      return if total_h <= 1_f32 || @span_ms <= 0.0
+      vis_start = @pan_ms
+      vis_dur = visible_duration_ms
+      vis_end = vis_start + vis_dur
+      @overlay_bands.each do |band|
+        next if band.end_ms < vis_start || band.start_ms > vis_end
+        rel_s = ((band.start_ms - vis_start) / vis_dur).clamp(0.0, 1.0)
+        rel_e = ((band.end_ms - vis_start) / vis_dur).clamp(0.0, 1.0)
+        bx = track_x + (rel_s * track_w).to_f32
+        bw = {((rel_e - rel_s) * track_w).to_f32, 2.5_f32}.max.clamp(1_f32, track_x + track_w - bx)
+        PaintHelpers.fill_rect(canvas, bx.to_f64, top_y.to_f64, bw.to_f64, total_h.to_f64, band.color.with_alpha(0.18_f32))
+        PaintHelpers.fill_rect(canvas, bx.to_f64, top_y.to_f64, bw.to_f64, 3.0, band.color)
+      end
     end
 
     private def compute_focus_links : Nil
       @focused_roles.clear
       @focused_flows.clear
-      @dim_unlinked = false
 
-      focus = @hovered_span || @selected_span
-      return unless focus
+      now = Time.instant
+      dt = if prev = @last_draw_time
+             (now - prev).total_seconds.to_f32.clamp(0.0_f32, 0.05_f32)
+           else
+             0.016_f32
+           end
+      @last_draw_time = now
 
-      @focused_roles[focus.id] = :focus
-      hovering = !@hovered_span.nil?
-      @dim_unlinked = hovering
+      if focus = @hovered_span || @selected_span
+        collect_span_links(focus, @focused_roles, @focused_flows)
+        @fade_roles.clear
+        @focused_roles.each { |k, v| @fade_roles[k] = v }
+        @last_focus_time = now
+        @dim_progress = (@dim_progress + dt / DIM_FADE_IN_SEC).clamp(0_f32, 1_f32)
+      else
+        if (now - @last_focus_time).total_seconds.to_f32 >= DIM_EXIT_GRACE_SEC
+          @dim_progress = (@dim_progress - dt / DIM_FADE_OUT_SEC).clamp(0_f32, 1_f32)
+        end
+        @fade_roles.clear if @dim_progress <= 0.001_f32
+      end
 
+      p = @dim_progress
+      @dim_amount = p * p * (3_f32 - 2_f32 * p)
+      @dim_step = (@dim_amount * 20_f32).round.to_i.clamp(0, 20).to_u8
+    end
+
+    private def collect_span_links(
+      focus : FlameSpan,
+      roles : Hash(UInt64, Symbol),
+      flows_out : Array(Tuple(FlameFlow, Symbol, FlameSpan?))?,
+    ) : Nil
+      roles[focus.id] = :focus
       return if !focus.linkable || @flows.empty?
 
       @flows.each do |fl|
         if fl.to_track == focus.track_id && fl.to_ms >= focus.start_ms - 0.15 && fl.to_ms <= focus.start_ms + 0.15
           peer = find_span_on_track(fl.from_track, fl.from_ms, match_end: false)
-          @focused_flows << {fl, :incoming, peer}
+          flows_out << {fl, :incoming, peer} if flows_out
           if p = peer
-            @focused_roles[p.id] ||= :incoming_peer
+            roles[p.id] ||= :incoming_peer
           end
         elsif fl.from_track == focus.track_id && fl.from_ms >= focus.start_ms - 0.05 && fl.from_ms <= focus.end_ms + 0.05
           peer = find_span_on_track(fl.to_track, fl.to_ms, match_end: true, preferred_name: fl.label)
-          @focused_flows << {fl, :outgoing, peer}
+          flows_out << {fl, :outgoing, peer} if flows_out
           if p = peer
-            @focused_roles[p.id] ||= :outgoing_peer
+            roles[p.id] ||= :outgoing_peer
           end
         end
       end
-
-      @dim_unlinked = true if !hovering && !@focused_flows.empty?
     end
 
     private def find_span_on_track(track_id : String, at_ms : Float64, *, match_end : Bool, preferred_name : String? = nil) : FlameSpan?
@@ -489,10 +609,30 @@ module Garnet::UI::Charts
       best
     end
 
-    private def draw_ruler(canvas : Graphics::Recorder, track_x : Float32, track_w : Float32, height : Float32) : Nil
-      ruler_bg = dark? ? Palette.rgb(0x131a27) : @palette.surface
-      PaintHelpers.fill_rect(canvas, 1.0, 1.0, track_w.to_f64, (RULER_HEIGHT - 1_f32).to_f64, ruler_bg)
-      PaintHelpers.fill_rect(canvas, 1.0, (RULER_HEIGHT - 1_f32).to_f64, track_w.to_f64, 1.0, @palette.border)
+    private def draw_ruler_grid(canvas : Graphics::Recorder, track_x : Float32, track_w : Float32, height : Float32) : Nil
+      return if @span_ms <= 0.0
+      ticks = 10
+      ticks.times do |step|
+        gx = track_x + (track_w * step / ticks.to_f32)
+        PaintHelpers.fill_rect(canvas, gx.to_f64, RULER_HEIGHT.to_f64, 1.0, (height - RULER_HEIGHT).to_f64, @palette.grid)
+      end
+    end
+
+    private def draw_sticky_ruler(canvas : Graphics::Recorder, track_x : Float32, track_w : Float32, height : Float32) : Nil
+      scroll_y = @scroll_y_provider.try(&.call) || 0_f32
+      ry = scroll_y.clamp(0_f32, {height - RULER_HEIGHT, 0_f32}.max)
+      @sticky_ruler_y = ry
+      shadow = PaintHelpers.text_shadow_color(@palette)
+
+      ruler_tint = dark? ? Palette.rgba(0x131a27, 0.78_f32) : @palette.surface.with_alpha(0.82_f32)
+      if scroll_y > 0.5_f32
+        canvas.save do
+          canvas.translate(track_x, ry + 1_f32)
+          canvas.backdrop_blur(RULER_BLUR, track_w, RULER_HEIGHT - 1_f32)
+        end
+      end
+      PaintHelpers.fill_rect(canvas, track_x.to_f64, (ry + 1_f32).to_f64, track_w.to_f64, (RULER_HEIGHT - 1_f32).to_f64, ruler_tint)
+      PaintHelpers.fill_rect(canvas, track_x.to_f64, (ry + RULER_HEIGHT - 1_f32).to_f64, track_w.to_f64, 1.0, @palette.border)
       return if @span_ms <= 0.0
 
       ticks = 10
@@ -500,10 +640,10 @@ module Garnet::UI::Charts
       vis_dur = visible_duration_ms
       ticks.times do |step|
         gx = track_x + (track_w * step / ticks.to_f32)
-        PaintHelpers.fill_rect(canvas, gx.to_f64, (RULER_HEIGHT - 5_f32).to_f64, 1.0, (height - RULER_HEIGHT + 5_f32).to_f64, @palette.grid)
+        PaintHelpers.fill_rect(canvas, gx.to_f64, (ry + RULER_HEIGHT - 5_f32).to_f64, 1.0, 5.0, @palette.border)
         t_ms = vis_start + vis_dur * step / ticks.to_f64
-        PaintHelpers.paint_text(canvas, PaintHelpers.format_duration_ms(t_ms), (gx + 4_f32).to_f64, 4.0, (track_w / ticks - 8_f32).to_f64,
-          @mono, 9.5_f32, @palette.muted)
+        PaintHelpers.paint_text_shadowed(canvas, PaintHelpers.format_duration_ms(t_ms), (gx + 4_f32).to_f64, (ry + 4_f32).to_f64,
+          (track_w / ticks - 8_f32).to_f64, @mono, 9.5_f32, @palette.muted, shadow)
       end
     end
 
@@ -523,7 +663,7 @@ module Garnet::UI::Charts
       end
 
       if collapsed
-        draw_collapsed_spans(canvas, track, track_x, y, track_w, lh)
+        draw_collapsed_spans(canvas, track.spans, track_x, y, track_w, lh)
       else
         content_y = y + HEADER_ROW_HEIGHT
         vis_start = @pan_ms
@@ -535,24 +675,68 @@ module Garnet::UI::Charts
     end
 
     private def draw_track_header(canvas : Graphics::Recorder, track : FlameTrack,
-                                  track_x : Float32, y : Float32, track_w : Float32, lh : Float32) : Nil
+                                  track_x : Float32, y : Float32, track_w : Float32, lh : Float32,
+                                  active_pct : Float64, has_hot : Bool) : Nil
       collapsed = track_collapsed?(track.id)
       selected_track = @selected_track_id == track.id
       hovered_track = @hovered_track_id == track.id
       accent = selected_track ? @palette.cyan : track.accent
-      dur_str = track.total_ms > 0.001 ? PaintHelpers.format_duration_ms(track.total_ms) : nil
+      shadow = PaintHelpers.text_shadow_color(@palette)
+      pct_txt = format_active_pct(active_pct)
+      pct_col = if has_hot || active_pct >= 70.0
+                  @palette.amber
+                elsif active_pct >= 1.0
+                  @palette.emerald
+                else
+                  @palette.muted
+                end
 
       if collapsed
-        pill_w = {210_f32, track_w * 0.42_f32}.min
-        pill_bg = if selected_track
-                    @palette.cyan.with_alpha(dark? ? 0.24_f32 : 0.18_f32)
+        # Progressive frosted-glass left pill (spans remain visible and softly blur underneath)
+        pill_w = {220_f32, track_w * 0.44_f32}.min
+        base_bg = if selected_track
+                    @palette.cyan
                   elsif hovered_track
-                    @palette.surface_inner.with_alpha(0.95_f32)
+                    @palette.surface_inner
                   else
-                    dark? ? Palette.rgba(0x0d121c, 0.92_f32) : Palette.rgba(0xffffff, 0.94_f32)
+                    dark? ? Palette.rgb(0x0d121c) : Palette.rgb(0xffffff)
                   end
-        PaintHelpers.fill_rect(canvas, track_x.to_f64, y.to_f64, pill_w.to_f64, lh.to_f64, pill_bg)
-        PaintHelpers.fill_rect(canvas, (track_x + pill_w - 1_f32).to_f64, y.to_f64, 1.0, lh.to_f64, @palette.border)
+        left_blur = Graphics::BackdropBlur.progressive(4.5_f32, 0_f32, 0_f32, pill_w, 0_f32, start_strength: 1_f32, end_strength: 0_f32, steps: 3)
+        canvas.save do
+          canvas.translate(track_x, y)
+          canvas.backdrop_blur(left_blur, pill_w, lh)
+        end
+        top_a = selected_track ? (dark? ? 0.30_f32 : 0.22_f32) : (dark? ? 0.86_f32 : 0.90_f32)
+        mid_a = selected_track ? (dark? ? 0.18_f32 : 0.14_f32) : (dark? ? 0.62_f32 : 0.68_f32)
+        left_grad = Graphics::LinearGradient.new(
+          0_f32, 0_f32, 1_f32, 0_f32,
+          [
+            Graphics::GradientStop.new(0.0_f32, base_bg.with_alpha(top_a)),
+            Graphics::GradientStop.new(0.68_f32, base_bg.with_alpha(mid_a)),
+            Graphics::GradientStop.new(1.0_f32, base_bg.with_alpha(0.0_f32)),
+          ]
+        )
+        PaintHelpers.fill_rect_gradient(canvas, track_x.to_f64, y.to_f64, pill_w.to_f64, lh.to_f64, left_grad)
+
+        # Narrow progressive frosted-glass right gutter for ACTIVE %
+        right_w = {72_f32, track_w * 0.20_f32}.min
+        right_x = track_x + track_w - right_w
+        right_blur = Graphics::BackdropBlur.progressive(4.5_f32, 0_f32, 0_f32, right_w, 0_f32, start_strength: 0_f32, end_strength: 1_f32, steps: 3)
+        canvas.save do
+          canvas.translate(right_x, y)
+          canvas.backdrop_blur(right_blur, right_w, lh)
+        end
+        right_bg = dark? ? Palette.rgb(0x0d121c) : Palette.rgb(0xffffff)
+        right_grad = Graphics::LinearGradient.new(
+          0_f32, 0_f32, 1_f32, 0_f32,
+          [
+            Graphics::GradientStop.new(0.0_f32, right_bg.with_alpha(0.0_f32)),
+            Graphics::GradientStop.new(0.45_f32, right_bg.with_alpha(dark? ? 0.65_f32 : 0.72_f32)),
+            Graphics::GradientStop.new(1.0_f32, right_bg.with_alpha(dark? ? 0.88_f32 : 0.92_f32)),
+          ]
+        )
+        PaintHelpers.fill_rect_gradient(canvas, right_x.to_f64, y.to_f64, right_w.to_f64, lh.to_f64, right_grad)
+
         if selected_track
           PaintHelpers.fill_rect(canvas, track_x.to_f64, y.to_f64, track_w.to_f64, 1.5, @palette.cyan)
           PaintHelpers.fill_rect(canvas, track_x.to_f64, (y + lh - 1.5_f32).to_f64, track_w.to_f64, 1.5, @palette.cyan)
@@ -560,14 +744,11 @@ module Garnet::UI::Charts
 
         PaintHelpers.draw_chevron(canvas, track_x + 11_f32, y + lh * 0.5_f32, true, selected_track ? @palette.text : @palette.muted)
         PaintHelpers.fill_circle(canvas, (track_x + 24_f32).to_f64, (y + lh * 0.5_f32).to_f64, 3.2, accent)
-        label_w = dur_str ? pill_w - 94_f32 : pill_w - 36_f32
+        label_w = pill_w - 44_f32
         if txt = PaintHelpers.truncate_text(track.label, label_w, 10.5_f32)
-          PaintHelpers.paint_text(canvas, txt, (track_x + 33_f32).to_f64, (y + 6_f32).to_f64, label_w.to_f64, @bold, 10.5_f32, @palette.text)
+          PaintHelpers.paint_text_shadowed(canvas, txt, (track_x + 33_f32).to_f64, (y + 6_f32).to_f64, label_w.to_f64, @bold, 10.5_f32, @palette.text, shadow)
         end
-        if d = dur_str
-          PaintHelpers.paint_text_right(canvas, d, (track_x + pill_w - 8_f32).to_f64, (y + 6.5_f32).to_f64, @mono, 9.5_f32,
-            selected_track ? @palette.text : @palette.muted)
-        end
+        PaintHelpers.paint_text_right_shadowed(canvas, pct_txt, (track_x + track_w - 8_f32).to_f64, (y + 6.5_f32).to_f64, @mono, 9.5_f32, pct_col, shadow)
         @toggle_hits << FlameTrackToggleHit.new(track_x, y, CHEVRON_WIDTH, lh, track.id)
         @header_hits << FlameTrackHeaderHit.new(track_x + CHEVRON_WIDTH, y, pill_w - CHEVRON_WIDTH, lh, track.id)
       else
@@ -588,22 +769,55 @@ module Garnet::UI::Charts
 
         PaintHelpers.draw_chevron(canvas, track_x + 11_f32, y + hdr_h * 0.5_f32, false, selected_track ? @palette.text : @palette.muted)
         PaintHelpers.fill_circle(canvas, (track_x + 24_f32).to_f64, (y + hdr_h * 0.5_f32).to_f64, 3.2, accent)
+        dur_str = track.total_ms > 0.001 ? PaintHelpers.format_duration_ms(track.total_ms) : nil
         title = dur_str ? "#{track.label}   ·   #{dur_str}" : track.label
-        PaintHelpers.paint_text(canvas, title, (track_x + 34_f32).to_f64, (y + 5_f32).to_f64, (track_w - 44_f32).to_f64,
+        PaintHelpers.paint_text(canvas, title, (track_x + 34_f32).to_f64, (y + 5_f32).to_f64, (track_w - 132_f32).to_f64,
           @bold, 10.5_f32, @palette.text)
+        active_lbl = "#{pct_txt} active"
+        PaintHelpers.paint_text_right(canvas, active_lbl, (track_x + track_w - 10_f32).to_f64, (y + 6_f32).to_f64, @mono, 9.5_f32, pct_col)
         @toggle_hits << FlameTrackToggleHit.new(track_x, y, CHEVRON_WIDTH, hdr_h, track.id)
         @header_hits << FlameTrackHeaderHit.new(track_x + CHEVRON_WIDTH, y, track_w - CHEVRON_WIDTH, hdr_h, track.id)
       end
     end
 
-    private def draw_collapsed_spans(canvas : Graphics::Recorder, track : FlameTrack,
+    private def span_gradient(col : Garnet::Color, kind : UInt8, dim_step : UInt8) : Graphics::LinearGradient
+      key = {col, kind, dim_step, dark?}
+      if cached = @span_grad_cache[key]?
+        return cached
+      end
+      @span_grad_cache.clear if @span_grad_cache.size >= 512
+      t = dim_step.to_f32 / 20_f32
+      scale = 1.0_f32 - t * 0.58_f32
+      base_a = col.alpha * scale
+      top_a, mid_a, bot_a = case kind
+                            when 1_u8 # hot / stalled
+                              dark? ? {0.78_f32, 0.42_f32, 0.14_f32} : {0.66_f32, 0.35_f32, 0.10_f32}
+                            when 2_u8 # quiet baseline (wait / parked)
+                              dark? ? {0.68_f32, 0.34_f32, 0.08_f32} : {0.58_f32, 0.28_f32, 0.06_f32}
+                            when 3_u8 # collapsed track bar
+                              dark? ? {0.82_f32, 0.44_f32, 0.10_f32} : {0.72_f32, 0.36_f32, 0.08_f32}
+                            else      # normal active span
+                              dark? ? {0.62_f32, 0.30_f32, 0.06_f32} : {0.52_f32, 0.25_f32, 0.05_f32}
+                            end
+      grad = Graphics::LinearGradient.new(
+        0_f32, 0_f32, 0_f32, 1_f32,
+        [
+          Graphics::GradientStop.new(0.0_f32, col.with_alpha((base_a * top_a).clamp(0_f32, 1_f32))),
+          Graphics::GradientStop.new(0.55_f32, col.with_alpha((base_a * mid_a).clamp(0_f32, 1_f32))),
+          Graphics::GradientStop.new(1.0_f32, col.with_alpha((base_a * bot_a).clamp(0_f32, 1_f32))),
+        ]
+      )
+      @span_grad_cache[key] = grad
+    end
+
+    private def draw_collapsed_spans(canvas : Graphics::Recorder, spans : Array(FlameSpan),
                                      track_x : Float32, y : Float32, track_w : Float32, lh : Float32) : Nil
       vis_start = @pan_ms
       vis_dur = visible_duration_ms
       sy = y + 4_f32
       sh = lh - 8_f32
       mid_y = sy + sh * 0.5_f32
-      track.spans.each do |sp|
+      spans.each do |sp|
         next if sp.end_ms < vis_start || sp.start_ms > vis_start + vis_dur
         rel_s = ((sp.start_ms - vis_start) / vis_dur).clamp(0.0, 1.0)
         rel_e = ((sp.end_ms - vis_start) / vis_dur).clamp(0.0, 1.0)
@@ -613,9 +827,18 @@ module Garnet::UI::Charts
         sw = ({((rel_e - rel_s) * track_w).to_f32, 2_f32}.max).clamp(0.5_f32, remain)
         role = @focused_roles[sp.id]?
         @span_y_mid[sp.id] = mid_y if role
-        faded = @dim_unlinked && role.nil?
-        col = faded ? sp.color.with_alpha(sp.color.alpha * 0.24_f32) : sp.color
-        PaintHelpers.fill_rect(canvas, sx.to_f64, sy.to_f64, sw.to_f64, sh.to_f64, col)
+        dstep = (@dim_step > 0_u8 && !@fade_roles.has_key?(sp.id)) ? @dim_step : 0_u8
+        scale = 1.0_f32 - (dstep.to_f32 / 20_f32) * 0.58_f32
+        if sp.baseline_ratio > 0_f32
+          bh = (sh * sp.baseline_ratio).clamp(3_f32, sh)
+          by = sy + sh - bh
+          PaintHelpers.fill_rect_gradient(canvas, sx.to_f64, by.to_f64, sw.to_f64, bh.to_f64, span_gradient(sp.color, 2_u8, dstep))
+        else
+          kind = (sp.hot || sp.stalled) ? 1_u8 : 3_u8
+          PaintHelpers.fill_rect_gradient(canvas, sx.to_f64, sy.to_f64, sw.to_f64, sh.to_f64, span_gradient(sp.color, kind, dstep))
+          cap_a = (sp.color.alpha * 0.92_f32 * scale).clamp(0_f32, 1_f32)
+          PaintHelpers.fill_rect(canvas, sx.to_f64, sy.to_f64, sw.to_f64, 1.2, sp.color.with_alpha(cap_a))
+        end
         draw_span_highlight(canvas, sp, role, sx, sy, sw, sh)
         @hits << FlameSpanHit.new(sx, sy, sw, sh, sp)
       end
@@ -637,19 +860,43 @@ module Garnet::UI::Charts
 
       role = @focused_roles[sp.id]?
       @span_y_mid[sp.id] = sy + sh * 0.5_f32 if role
-      faded = @dim_unlinked && role.nil?
+      dstep = (@dim_step > 0_u8 && !@fade_roles.has_key?(sp.id)) ? @dim_step : 0_u8
+      scale = 1.0_f32 - (dstep.to_f32 / 20_f32) * 0.58_f32
 
-      col = faded ? sp.color.with_alpha(sp.color.alpha * 0.24_f32) : sp.color
-      PaintHelpers.fill_rect(canvas, sx.to_f64, sy.to_f64, sw.to_f64, sh.to_f64, col)
-      edge_base = dark? ? Palette.rgba(0x080b12, 0.55_f32) : Palette.rgba(0x0f172a, 0.20_f32)
-      edge_col = faded ? edge_base.with_alpha(edge_base.alpha * 0.30_f32) : edge_base
-      PaintHelpers.stroke_rect(canvas, sx.to_f64, sy.to_f64, sw.to_f64, sh.to_f64, edge_col, 1.0)
+      if sp.baseline_ratio > 0_f32
+        # Low-profile baseline for wait / I/O / parked states fading softly to the bottom
+        bh = (sh * sp.baseline_ratio).clamp(4_f32, sh)
+        by = sy + sh - bh
+        PaintHelpers.fill_rect_gradient(canvas, sx.to_f64, by.to_f64, sw.to_f64, bh.to_f64, span_gradient(sp.color, 2_u8, dstep))
+        cap_a = (sp.color.alpha * 0.78_f32 * scale).clamp(0_f32, 1_f32)
+        PaintHelpers.fill_rect(canvas, sx.to_f64, by.to_f64, sw.to_f64, 1.0, sp.color.with_alpha(cap_a))
+      else
+        kind = (sp.hot || sp.stalled) ? 1_u8 : 0_u8
+        PaintHelpers.fill_rect_gradient(canvas, sx.to_f64, sy.to_f64, sw.to_f64, sh.to_f64, span_gradient(sp.color, kind, dstep))
 
-      if sw >= 38_f32 && sp.show_label
-        label = sw >= 120_f32 ? "#{sp.label}  #{PaintHelpers.format_duration_ms(sp.duration_ms)}" : sp.label
-        if txt = PaintHelpers.truncate_text(label, sw - 8_f32, 9.5_f32)
-          txt_col = faded ? @palette.muted.with_alpha(0.35_f32) : Palette.rgb(0x0b0f17)
-          PaintHelpers.paint_text(canvas, txt, (sx + 4_f32).to_f64, (sy + 4_f32).to_f64, (sw - 8_f32).to_f64, @sans, 9.5_f32, txt_col)
+        # Crisp luminous top accent cap (echoing TimeSeriesChart & HistogramChart)
+        cap_h = sp.stalled ? 2.0 : 1.5
+        cap_base = (sp.stalled || sp.hot) ? 1.0_f32 : 0.95_f32
+        cap_a = (sp.color.alpha * cap_base * scale).clamp(0_f32, 1_f32)
+        PaintHelpers.fill_rect(canvas, sx.to_f64, sy.to_f64, sw.to_f64, cap_h, sp.color.with_alpha(cap_a))
+
+        # Subtle vertical side hairlines so adjacent spans separate cleanly while the bottom fades out
+        if sw >= 4_f32
+          side_base = sp.stalled ? 0.62_f32 : (sp.hot ? 0.38_f32 : 0.24_f32)
+          side_col = sp.color.with_alpha((sp.color.alpha * side_base * scale).clamp(0_f32, 1_f32))
+          PaintHelpers.fill_rect(canvas, sx.to_f64, (sy + cap_h).to_f64, 1.0, (sh - cap_h).to_f64, side_col)
+          PaintHelpers.fill_rect(canvas, (sx + sw - 1_f32).to_f64, (sy + cap_h).to_f64, 1.0, (sh - cap_h).to_f64, side_col)
+        end
+
+        if sw >= 38_f32 && sp.show_label
+          prefix = sp.hot ? "! " : ""
+          label = sw >= 120_f32 ? "#{prefix}#{sp.label}  #{PaintHelpers.format_duration_ms(sp.duration_ms)}" : "#{prefix}#{sp.label}"
+          if txt = PaintHelpers.truncate_text(label, sw - 8_f32, 9.5_f32)
+            shadow = PaintHelpers.text_shadow_color(@palette)
+            txt_a = (0.48_f32 + 0.52_f32 * scale).clamp(0_f32, 1_f32)
+            txt_col = dstep > 0_u8 ? @palette.text.with_alpha(txt_a) : @palette.text
+            PaintHelpers.paint_text_shadowed(canvas, txt, (sx + 4_f32).to_f64, (sy + 4_f32).to_f64, (sw - 8_f32).to_f64, @sans, 9.5_f32, txt_col, shadow)
+          end
         end
       end
 

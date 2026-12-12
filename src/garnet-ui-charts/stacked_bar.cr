@@ -19,16 +19,24 @@ module Garnet::UI::Charts
     end
   end
 
-  # Stacked vertical bar chart (e.g. GC Stop-The-World pause phase waterfall,
-  # frame timing breakdown) with percentile summary and hover breakdown readout.
+  # Edge-to-edge stacked vertical bar chart (e.g. GC Stop-The-World pause phase waterfall,
+  # frame timing breakdown) with inset shadowed axes, independently configurable left-edge
+  # progressive glass blur (`backdrop_blur`) and gradient fade (`backdrop_fade`), percentile
+  # summary readout, and `HoverPopover`-styled bar breakdown tooltip.
   class StackedBarChart
+    DEFAULT_AXIS_FADE = TimeSeriesChart::DEFAULT_AXIS_FADE
+    DEFAULT_AXIS_BLUR = TimeSeriesChart::DEFAULT_AXIS_BLUR
+
     getter entity : Entity
     property title : String
     property unit : String
     property empty_message : String
     getter palette : Palette
+    getter backdrop_fade : GradientFade?
+    getter backdrop_blur : Graphics::BackdropBlur?
 
     @family : Text::FontFamily
+    @sans : Text::FontFamily
     @mono : Text::FontFamily
     @categories = [] of BarCategory
     @bars = [] of StackedBar
@@ -46,13 +54,17 @@ module Garnet::UI::Charts
       @title : String,
       @family : Text::FontFamily,
       *,
+      sans : Text::FontFamily? = nil,
       mono : Text::FontFamily? = nil,
       @unit : String = " ms",
       @empty_message : String = "No events recorded yet.",
       @palette : Palette = Palette.dark,
+      @backdrop_fade : GradientFade? = DEFAULT_AXIS_FADE,
+      @backdrop_blur : Graphics::BackdropBlur? = DEFAULT_AXIS_BLUR,
       height : Float32 = 220_f32,
       test_id : String? = nil,
     )
+      @sans = sans || @family
       @mono = mono || @family
       @entity = Widgets.panel(Style.new(
         layout: L::Style.new(grow: 1_f32, min_width: 240_f32, height: L::Length.points(height), shrink: 0_f32),
@@ -126,17 +138,24 @@ module Garnet::UI::Charts
         return best if best
       end
       visible = visible_bars
-      return nil if visible.empty? || @last_width <= 80.0
-      pad_l = 60.0
-      pad_r = 18.0
-      pw = {@last_width - pad_l - pad_r, 10.0}.max
-      return nil unless lx >= pad_l && lx <= pad_l + pw
+      return nil if visible.empty? || @last_width <= 24.0
+      plot_l = 2.0
+      pw = {@last_width - 4.0, 10.0}.max
+      return nil unless lx >= plot_l && lx <= plot_l + pw
       slot = pw / visible.size.to_f64
-      idx = ((lx - pad_l) / slot).floor.to_i.clamp(0, visible.size - 1)
+      idx = ((lx - plot_l) / slot).floor.to_i.clamp(0, visible.size - 1)
       visible[idx]
     end
 
     def palette=(@palette : Palette) : Nil
+      @revision &+= 1
+    end
+
+    def backdrop_fade=(@backdrop_fade : GradientFade?) : Nil
+      @revision &+= 1
+    end
+
+    def backdrop_blur=(@backdrop_blur : Graphics::BackdropBlur?) : Nil
       @revision &+= 1
     end
 
@@ -160,81 +179,45 @@ module Garnet::UI::Charts
       @last_width = w
       return unless w > 24 && h > 24
 
-      PaintHelpers.paint_card(canvas, width, height, @palette)
-      PaintHelpers.paint_text(canvas, @title, 16.0, 14.0, w * 0.55, @family, 12.5_f32, @palette.text)
+      shadow = PaintHelpers.text_shadow_color(@palette)
 
-      # Legend top-right
-      lx = w - 16.0
-      @categories.reverse_each do |cat|
-        lw = PaintHelpers.paint_text_right(canvas, cat.name, lx, 15.0, @family, 10.0_f32, @palette.muted)
-        lx -= lw + 10.0
-        PaintHelpers.fill_circle(canvas, lx + 3.5, 20.5, 3.5, cat.color)
-        lx -= 12.0
-      end
+      # Layer 1: Card surface fill
+      PaintHelpers.paint_card_fill(canvas, width, height, @palette, radius: 10_f32)
 
-      pad_l = 60.0
-      pad_r = 18.0
-      pad_t = 44.0
-      pad_b = @window_ms ? 36.0 : 28.0
-      pw = {w - pad_l - pad_r, 10.0}.max
-      ph = {h - pad_t - pad_b, 10.0}.max
+      # Edge-to-edge plot geometry matching TimeSeriesChart
+      plot_l = 2.0
+      plot_r = w - 2.0
+      pad_t = 38.0
+      base_y = h - 2.0
+      pw = {plot_r - plot_l, 10.0}.max
+      ph = {base_y - pad_t, 10.0}.max
 
       @painted_bars.clear
       visible = visible_bars
-      if visible.empty?
-        if win_ms = @window_ms
-          if win_ms > 0
-            axis_y = pad_t + ph + 4.0
-            PaintHelpers.paint_text(canvas, "-#{PaintHelpers.format_window_ms(win_ms)}", pad_l, axis_y, 64.0, @mono, 9.0_f32, @palette.muted)
-            PaintHelpers.paint_text_centered(canvas, "-#{PaintHelpers.format_window_ms(win_ms // 2)}", pad_l + pw * 0.5, axis_y, @mono, 9.0_f32, @palette.muted)
-            PaintHelpers.paint_text_right(canvas, "now", pad_l + pw, axis_y, @mono, 9.0_f32, @palette.cyan)
-          end
-        end
-        PaintHelpers.paint_text(canvas, @empty_message, pad_l, pad_t + ph * 0.45, pw, @family, 11.0_f32, @palette.muted)
-        return
-      end
-
-      max_v = visible.max_of(&.total)
-      max_v = PaintHelpers.nice_ceiling({max_v * 1.15, 0.5}.max)
-
-      # Gridlines
-      (1..4).each do |i|
-        frac = i.to_f64 / 4.0
-        y = pad_t + ph * (1.0 - frac)
-        PaintHelpers.grid_h_line(canvas, pad_l, pad_l + pw, y, @palette.grid)
-        PaintHelpers.paint_text_right(canvas, "#{PaintHelpers.format_number(max_v * frac)}#{@unit}", pad_l - 8.0, y - 6.0, @mono, 9.5_f32, @palette.muted)
-      end
-      PaintHelpers.grid_h_line(canvas, pad_l, pad_l + pw, pad_t + ph, @palette.border)
-
       win_ms = @window_ms
       use_time_x = !!(win_ms && win_ms > 0 && visible.any? { |b| b.timestamp_ms > 0 })
       end_ts = use_time_x ? (@anchor_ts_ms || visible.last.timestamp_ms) : 0_i64
       start_ts = use_time_x ? (end_ts - win_ms.not_nil!) : 0_i64
 
-      if use_time_x && win_ms
-        axis_y = pad_t + ph + 4.0
-        PaintHelpers.paint_text(canvas, "-#{PaintHelpers.format_window_ms(win_ms)}", pad_l, axis_y, 64.0, @mono, 9.0_f32, @palette.muted)
-        PaintHelpers.paint_text_centered(canvas, "-#{PaintHelpers.format_window_ms(win_ms // 2)}", pad_l + pw * 0.5, axis_y, @mono, 9.0_f32, @palette.muted)
-        PaintHelpers.paint_text_right(canvas, "now", pad_l + pw, axis_y, @mono, 9.0_f32, @palette.cyan)
-      end
+      max_v = visible.empty? ? 1.0 : PaintHelpers.nice_ceiling({visible.max_of(&.total) * 1.15, 0.5}.max)
+      steps = 4
 
       slot = pw / {visible.size, 1}.max.to_f64
       bar_w = use_time_x ? (pw / {visible.size * 1.5, 48.0}.max).clamp(3.0, 12.0) : (slot * 0.72).clamp(2.5, 20.0)
 
-      # Compute bar positions
       visible.each_with_index do |bar, idx|
         cx = if use_time_x && bar.timestamp_ms > 0
                frac_x = ((bar.timestamp_ms - start_ts).to_f64 / win_ms.not_nil!.to_f64).clamp(0.0, 1.0)
-               pad_l + frac_x * pw
+               plot_l + frac_x * pw
              else
-               pad_l + (idx.to_f64 + 0.5) * slot
+               plot_l + (idx.to_f64 + 0.5) * slot
              end
         @painted_bars << {cx, bar_w, bar}
       end
 
       hovered_idx : Int32? = nil
       if hx = @hover_x
-        if hx >= pad_l && hx <= pad_l + pw
+        if !visible.empty? && hx >= plot_l && hx <= plot_r
           best_d = use_time_x ? 18.0 : slot
           @painted_bars.each_with_index do |(cx, _bw, _bar), idx|
             d = (hx.to_f64 - cx).abs
@@ -246,69 +229,184 @@ module Garnet::UI::Charts
         end
       end
 
-      @painted_bars.each_with_index do |(cx, bw, bar), idx|
-        x = (cx - bw * 0.5).clamp(pad_l, pad_l + pw - bw)
-        hl_w = use_time_x ? bw + 6.0 : slot
-        hl_x = use_time_x ? (cx - hl_w * 0.5).clamp(pad_l, pad_l + pw - hl_w) : (pad_l + idx.to_f64 * slot)
-        selected = (@selected_label == bar.label)
-        if selected
-          PaintHelpers.fill_rect(canvas, hl_x, pad_t, hl_w, ph, @palette.cyan.with_alpha(0.18_f32))
-          PaintHelpers.fill_rect(canvas, hl_x, pad_t, hl_w, 2.0, @palette.cyan)
-        elsif hovered_idx == idx
-          PaintHelpers.fill_rect(canvas, hl_x, pad_t, hl_w, ph, @palette.crosshair.with_alpha(0.14_f32))
+      # Layers 2-3: Full-bleed horizontal gridlines & vertical-gradient stacked bars
+      # (optionally progressively blurred along the left Y-axis edge).
+      draw_plot_layers = ->(c : Graphics::Recorder) do
+        (1..steps).each do |i|
+          frac = i.to_f64 / steps.to_f64
+          y = pad_t + ph * (1.0 - frac)
+          PaintHelpers.grid_h_line(c, plot_l, plot_r, y, @palette.grid)
         end
 
-        y_cursor = pad_t + ph
+        @painted_bars.each_with_index do |(cx, bw, bar), idx|
+          x = (cx - bw * 0.5).clamp(plot_l, plot_r - bw)
+          hl_w = use_time_x ? bw + 6.0 : slot
+          hl_x = use_time_x ? (cx - hl_w * 0.5).clamp(plot_l, plot_r - hl_w) : (plot_l + idx.to_f64 * slot)
+          selected = (@selected_label == bar.label)
+          if selected
+            PaintHelpers.fill_rect(c, hl_x, pad_t, hl_w, ph, @palette.cyan.with_alpha(0.18_f32))
+            PaintHelpers.fill_rect(c, hl_x, pad_t, hl_w, 2.0, @palette.cyan)
+          elsif hovered_idx == idx
+            PaintHelpers.fill_rect(c, hl_x, pad_t, hl_w, ph, @palette.crosshair.with_alpha(0.14_f32))
+          end
+
+          y_cursor = base_y
+          known = 0.0
+          bar.segments.each_with_index do |val, si|
+            next if val <= 0.0
+            known += val
+            col = @categories[si]?.try(&.color) || @palette.muted
+            sh = {(val / max_v) * ph, 1.2}.max
+            y_cursor -= sh
+            paint_bar_segment(c, x, y_cursor, bw, sh, col)
+          end
+
+          rem = (bar.total - known).clamp(0.0..)
+          if rem > 0.001
+            sh = {(rem / max_v) * ph, 1.2}.max
+            y_cursor -= sh
+            paint_bar_segment(c, x, y_cursor, bw, sh, @palette.muted.with_alpha(0.55_f32))
+          end
+        end
+      end
+
+      if (blur = @backdrop_blur) && !visible.empty?
+        card_mesh = PaintHelpers.card_mesh(width, height, radius: 10_f32)
+        canvas.progressive_blur(blur, width, height, mesh: card_mesh) do
+          draw_plot_layers.call(canvas)
+        end
+      else
+        draw_plot_layers.call(canvas)
+      end
+
+      # Layer 4 (independent): Optional left-edge gradient fade scrim behind Y-axis labels
+      if (fade = @backdrop_fade) && !visible.empty?
+        scrim_grad = fade.to_gradient(w, @palette.surface)
+        PaintHelpers.fill_card_gradient(canvas, width, height, scrim_grad, radius: 10_f32)
+      end
+
+      # Layer 5: Crisp rounded card border on top of edge-to-edge bars
+      PaintHelpers.paint_card_border(canvas, width, height, @palette.border, radius: 10_f32)
+
+      # Layer 6: Inset shadowed header, legend, percentile readout, and axis labels
+      tw = PaintHelpers.paint_text_shadowed(canvas, @title, 14.0, 12.0, w * 0.45, @family, 12.5_f32, @palette.text, shadow)
+
+      # Right-aligned legend matching TimeSeriesChart
+      lx = w - 14.0
+      @categories.reverse_each do |cat|
+        lw = PaintHelpers.paint_text_right_shadowed(canvas, cat.name, lx, 13.0, @mono, 10.0_f32, @palette.text, shadow)
+        lx -= lw + 10.0
+        PaintHelpers.fill_circle(canvas, lx + 3.5, 18.5, 3.5, cat.color)
+        lx -= 12.0
+      end
+
+      # Inline percentile readout tucked next to title when space permits
+      unless visible.empty?
+        totals = visible.map(&.total).sort!
+        p50 = totals[totals.size // 2]
+        p95 = totals[((totals.size - 1) * 0.95).round.to_i]
+        full_stat = "#{visible.size} cycles · p50 #{PaintHelpers.format_number(p50)}#{@unit} · p95 #{PaintHelpers.format_number(p95)}#{@unit} · max #{PaintHelpers.format_number(totals.last)}#{@unit}"
+        short_stat = "p50 #{PaintHelpers.format_number(p50)}#{@unit} · p95 #{PaintHelpers.format_number(p95)}#{@unit} · max #{PaintHelpers.format_number(totals.last)}#{@unit}"
+        sub_x = 14.0 + tw.to_f64 + 10.0
+        avail = lx - sub_x - 8.0
+        stat_text = if PaintHelpers.measure_width(full_stat, @mono, 10.0_f32) <= avail
+                      full_stat
+                    elsif PaintHelpers.measure_width(short_stat, @mono, 10.0_f32) <= avail
+                      short_stat
+                    else
+                      nil
+                    end
+        if stat_text
+          PaintHelpers.paint_text_shadowed(canvas, stat_text, sub_x, 13.5, avail, @mono, 10.0_f32, @palette.muted, shadow)
+        end
+      end
+
+      # Inset Y-axis labels tucked right below each horizontal gridline
+      unless visible.empty?
+        (1..steps).each do |i|
+          frac = i.to_f64 / steps.to_f64
+          y = pad_t + ph * (1.0 - frac)
+          label = "#{PaintHelpers.format_number(max_v * frac)}#{@unit}"
+          PaintHelpers.paint_text_shadowed(canvas, label, 12.0, y + 3.0, 88.0, @mono, 9.5_f32, @palette.muted, shadow)
+        end
+      end
+
+      # Inset rolling window X-axis labels along the bottom edge
+      if w_ms = @window_ms
+        if w_ms > 0
+          axis_y = h - 19.0
+          PaintHelpers.paint_text_shadowed(canvas, "-#{PaintHelpers.format_window_ms(w_ms)}", 12.0, axis_y, 64.0, @mono, 9.0_f32, @palette.muted, shadow)
+          PaintHelpers.paint_text_centered_shadowed(canvas, "-#{PaintHelpers.format_window_ms(w_ms // 2)}", w * 0.5, axis_y, @mono, 9.0_f32, @palette.muted, shadow)
+          PaintHelpers.paint_text_right_shadowed(canvas, "now", w - 12.0, axis_y, @mono, 9.0_f32, @palette.cyan, shadow)
+        end
+      end
+
+      if visible.empty?
+        PaintHelpers.paint_text_centered_shadowed(canvas, @empty_message, w * 0.5, pad_t + ph * 0.44, @family, 11.0_f32, @palette.muted, shadow)
+        return
+      end
+
+      # Layer 7: Structured HoverPopover-style bar breakdown tooltip
+      if hi = hovered_idx
+        bx, _bw, bar = @painted_bars[hi]
+        age : String? = nil
+        if use_time_x && bar.timestamp_ms > 0
+          rel_ms = {end_ts - bar.timestamp_ms, 0_i64}.max
+          age = rel_ms < 500 ? "now" : "-#{PaintHelpers.format_window_ms(rel_ms)}"
+        end
+
+        accent = @palette.amber
+        best_seg = 0.0
+        rows = [] of HoverRow
+        rows << HoverRow.new(nil, "Total Pause", "#{PaintHelpers.format_number(bar.total)}#{@unit}")
         known = 0.0
         bar.segments.each_with_index do |val, si|
           next if val <= 0.0
           known += val
-          col = @categories[si]?.try(&.color) || @palette.muted
-          sh = (val / max_v) * ph
-          y_cursor -= sh
-          PaintHelpers.fill_rect(canvas, x, y_cursor, bw, {sh, 1.2}.max, col)
-        end
-
-        rem = (bar.total - known).clamp(0.0..)
-        if rem > 0.001
-          sh = (rem / max_v) * ph
-          y_cursor -= sh
-          PaintHelpers.fill_rect(canvas, x, y_cursor, bw, {sh, 1.2}.max, @palette.muted.with_alpha(0.55_f32))
-        end
-      end
-
-      # Footer percentiles
-      totals = visible.map(&.total).sort!
-      p50 = totals[totals.size // 2]
-      p95 = totals[((totals.size - 1) * 0.95).round.to_i]
-      footer = "Cycles: #{visible.size}   |   p50: #{PaintHelpers.format_number(p50)}#{@unit}   |   p95: #{PaintHelpers.format_number(p95)}#{@unit}   |   max: #{PaintHelpers.format_number(totals.last)}#{@unit}"
-      PaintHelpers.paint_text(canvas, footer, pad_l, h - 16.0, pw, @mono, 9.5_f32, @palette.muted)
-
-      # Hover tooltip
-      if hi = hovered_idx
-        bx, _bw, bar = @painted_bars[hi]
-        lines = [{"#{bar.label} — #{PaintHelpers.format_number(bar.total)}#{@unit}", @palette.text}]
-        if use_time_x && bar.timestamp_ms > 0
-          rel_ms = {end_ts - bar.timestamp_ms, 0_i64}.max
-          age = rel_ms < 500 ? "now" : "-#{PaintHelpers.format_window_ms(rel_ms)}"
-          lines << {age, @palette.muted}
-        end
-        bar.segments.each_with_index do |val, si|
-          next if val <= 0.0
           if cat = @categories[si]?
-            lines << {"#{cat.name}: #{PaintHelpers.format_number(val)}#{@unit}", cat.color}
+            if val > best_seg
+              best_seg = val
+              accent = cat.color
+            end
+            rows << HoverRow.new(cat.color, cat.name, "#{PaintHelpers.format_number(val)}#{@unit}")
           end
         end
-        lines << {"Click bar to inspect", @palette.muted} if @on_select
-        tip_w = 172.0
-        tip_h = 10.0 + lines.size * 15.0
-        tx = bx + 10.0 + tip_w > pad_l + pw ? (bx - tip_w - 10.0) : (bx + 10.0)
-        ty = pad_t + 6.0
-        PaintHelpers.fill_rect(canvas, tx, ty, tip_w, tip_h, @palette.tooltip_bg)
-        PaintHelpers.stroke_rect(canvas, tx, ty, tip_w, tip_h, @palette.border, 1.0)
-        lines.each_with_index do |(txt, col), li|
-          PaintHelpers.paint_text(canvas, txt, tx + 7.0, ty + 5.0 + li * 15.0, tip_w - 14.0, @mono, 10.0_f32, col)
+        rem = (bar.total - known).clamp(0.0..)
+        if rem > 0.001
+          rows << HoverRow.new(@palette.muted, "Other", "#{PaintHelpers.format_number(rem)}#{@unit}", muted: true)
         end
+
+        HoverPopover.paint_on_canvas(
+          canvas,
+          bx, pad_t + 6.0,
+          plot_l, pad_t, plot_r, h - 6.0,
+          title: bar.label,
+          accent: accent,
+          palette: @palette,
+          sans: @sans,
+          bold: @family,
+          mono: @mono,
+          subtitle: age,
+          rows: rows,
+          footer: @on_select ? "Click bar to inspect" : nil,
+          min_width: 178.0,
+          max_width: 245.0,
+        )
+      end
+    end
+
+    private def paint_bar_segment(canvas : Graphics::Recorder, x : Float64, y : Float64, bw : Float64, sh : Float64, color : Garnet::Color) : Nil
+      if sh >= 3.0
+        grad = Graphics::LinearGradient.new(
+          0_f32, 0_f32, 0_f32, 1_f32,
+          [
+            Graphics::GradientStop.new(0.0_f32, color.with_alpha((color.alpha * 0.96_f32).clamp(0_f32, 1_f32))),
+            Graphics::GradientStop.new(1.0_f32, color.with_alpha((color.alpha * 0.68_f32).clamp(0_f32, 1_f32))),
+          ]
+        )
+        PaintHelpers.fill_rect_gradient(canvas, x, y, bw, sh, grad)
+      else
+        PaintHelpers.fill_rect(canvas, x, y, bw, sh, color)
       end
     end
   end

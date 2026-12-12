@@ -309,14 +309,17 @@ describe Garnet::UI::Charts do
       tip_rows: [
         C::HoverRow.new(pal.emerald, "Track", "Worker 0"),
         C::HoverRow.new(nil, "Duration", "5.0 ms"),
-      ]
+      ],
+      hot: true
     )
-    sp2 = C::FlameSpan.new(2_u64, "t1", "consumer", 6.0, 8.0, 0, pal.cyan)
+    sp2 = C::FlameSpan.new(2_u64, "t1", "consumer", 6.0, 8.0, 0, pal.cyan, baseline_ratio: 0.36_f32, active: false)
     flame.tracks = [
       C::FlameTrack.new("t0", "Worker 0", pal.emerald, [sp1], 1, 5.0),
       C::FlameTrack.new("t1", "Worker 1", pal.cyan, [sp2], 1, 8.0),
     ]
     flame.flows = [C::FlameFlow.new(10_u64, "t0", 4.0, "t1", 6.0, "consumer")]
+    flame.overlay_bands = [C::FlameBand.new(4.5, 5.5, pal.rose)]
+    flame.scroll_y_provider = -> { 12_f32 }
     flame.selected_span = sp1
 
     host = Garnet::UI::Widgets.panel(Garnet::UI::Style.new(

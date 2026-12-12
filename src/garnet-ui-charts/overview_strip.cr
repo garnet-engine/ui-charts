@@ -254,34 +254,33 @@ module Garnet::UI::Charts
       @palette.surface.red < 0.2_f32
     end
 
+    FOCUS_LENS_BLUR = Graphics::BackdropBlur.new(4.0_f32)
+    RULER_BLUR      = Graphics::BackdropBlur.new(4.5_f32)
+
     def draw(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
       @hovered_bucket = nil unless @interaction.try(&.hovered?)
 
+      shadow = PaintHelpers.text_shadow_color(@palette)
       bg = dark? ? Palette.rgb(0x0d121c) : @palette.surface_inner
-      ruler_bg = dark? ? Palette.rgb(0x131a27) : @palette.surface
+      ruler_tint = dark? ? Palette.rgba(0x131a27, 0.72_f32) : @palette.surface.with_alpha(0.76_f32)
       PaintHelpers.fill_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, bg)
-      PaintHelpers.stroke_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, @palette.border, 1.0)
       return if @buckets.empty? || @span_ms <= 0.0 || width <= 8_f32 || height <= 24_f32
 
       zoomed = @zoom > 1.001
       bottom_pad = zoomed ? (SCROLL_H + 3_f32) : 2_f32
       usable_h = (height - RULER_H - bottom_pad - 2_f32).clamp(6_f32, height)
       plot_bottom = height - bottom_pad
-
-      # Top timing ruler
-      PaintHelpers.fill_rect(canvas, 1.0, 1.0, (width - 2_f32).to_f64, (RULER_H - 1_f32).to_f64, ruler_bg)
-      PaintHelpers.fill_rect(canvas, 1.0, (RULER_H - 1_f32).to_f64, (width - 2_f32).to_f64, 1.0, @palette.border)
       vis_start = @pan_ms
       vis_dur = visible_duration_ms
       ticks = 8
+
+      # Vertical gridlines
       ticks.times do |step|
         gx = 1_f32 + ((width - 2_f32) * step / ticks.to_f32)
         PaintHelpers.fill_rect(canvas, gx.to_f64, RULER_H.to_f64, 1.0, (plot_bottom - RULER_H).to_f64, @palette.grid)
-        t_ms = vis_start + vis_dur * step / ticks.to_f64
-        PaintHelpers.paint_text(canvas, PaintHelpers.format_duration_ms(t_ms), (gx + 4_f32).to_f64, 2.5, 80.0, @mono, 9.5_f32, @palette.muted)
       end
 
-      # Stacked activity bars per bucket
+      # Stacked vertical-gradient activity bars per bucket
       max_total = @buckets.max_of?(&.total_value) || 1.0
       max_total = 0.001 if max_total <= 0.001
 
@@ -300,7 +299,18 @@ module Garnet::UI::Charts
           break if avail <= 0_f32
           h = ((seg.value / max_total) * usable_h).to_f32.clamp(1_f32, avail)
           y_cursor -= h
-          PaintHelpers.fill_rect(canvas, x0.to_f64, y_cursor.to_f64, bw.to_f64, h.to_f64, seg.color)
+          if h >= 4_f32
+            bar_grad = Graphics::LinearGradient.new(
+              0_f32, 0_f32, 0_f32, 1_f32,
+              [
+                Graphics::GradientStop.new(0.0_f32, seg.color),
+                Graphics::GradientStop.new(1.0_f32, seg.color.with_alpha(seg.color.alpha * 0.42_f32)),
+              ]
+            )
+            PaintHelpers.fill_rect_gradient(canvas, x0.to_f64, y_cursor.to_f64, bw.to_f64, h.to_f64, bar_grad)
+          else
+            PaintHelpers.fill_rect(canvas, x0.to_f64, y_cursor.to_f64, bw.to_f64, h.to_f64, seg.color)
+          end
         end
 
         if mc = b.marker_color
@@ -311,11 +321,11 @@ module Garnet::UI::Charts
         end
       end
 
-      # Overlaid trend polyline (e.g. Allocations or GPU ms)
-      draw_trend_line(canvas, width, RULER_H, plot_bottom, usable_h, vis_start, vis_dur)
+      # Overlaid trend polyline (e.g. Allocations or GPU ms) with soft gradient area glow
+      draw_trend_line(canvas, width, RULER_H, plot_bottom, usable_h, vis_start, vis_dur, shadow)
 
-      # Selection overlay (dim outside region)
-      dim_col = dark? ? Palette.rgba(0x060910, 0.56_f32) : Palette.rgba(0x0f172a, 0.14_f32)
+      # Frosted focus-lens curtains outside active selection/drag range
+      dim_col = dark? ? Palette.rgba(0x060910, 0.44_f32) : Palette.rgba(0x0f172a, 0.12_f32)
       edge_col = @palette.cyan
       active_range = if @dragging && (a = @drag_anchor_ms) && (b = @drag_end_ms)
                        a <= b ? {a, b} : {b, a}
@@ -325,20 +335,50 @@ module Garnet::UI::Charts
       if rng = active_range
         rx0 = ms_to_x(rng[0], width).clamp(1_f32, width - 1_f32)
         rx1 = ms_to_x(rng[1], width).clamp(1_f32, width - 1_f32)
-        PaintHelpers.fill_rect(canvas, 1.0, RULER_H.to_f64, (rx0 - 1_f32).to_f64, (plot_bottom - RULER_H).to_f64, dim_col) if rx0 > 1_f32
-        PaintHelpers.fill_rect(canvas, rx1.to_f64, RULER_H.to_f64, (width - 1_f32 - rx1).to_f64, (plot_bottom - RULER_H).to_f64, dim_col) if rx1 < width - 1_f32
-        PaintHelpers.fill_rect(canvas, rx0.to_f64, RULER_H.to_f64, 1.5, (plot_bottom - RULER_H).to_f64, edge_col)
-        PaintHelpers.fill_rect(canvas, (rx1 - 1.5_f32).clamp(1_f32, width - 2.5_f32).to_f64, RULER_H.to_f64, 1.5, (plot_bottom - RULER_H).to_f64, edge_col)
+        curtain_h = (plot_bottom - RULER_H).clamp(1_f32, height)
+        if rx0 > 2_f32
+          lw = rx0 - 1_f32
+          canvas.save do
+            canvas.translate(1_f32, RULER_H)
+            canvas.backdrop_blur(FOCUS_LENS_BLUR, lw, curtain_h)
+          end
+          PaintHelpers.fill_rect(canvas, 1.0, RULER_H.to_f64, lw.to_f64, curtain_h.to_f64, dim_col)
+        end
+        if rx1 < width - 2_f32
+          rw = width - 1_f32 - rx1
+          canvas.save do
+            canvas.translate(rx1, RULER_H)
+            canvas.backdrop_blur(FOCUS_LENS_BLUR, rw, curtain_h)
+          end
+          PaintHelpers.fill_rect(canvas, rx1.to_f64, RULER_H.to_f64, rw.to_f64, curtain_h.to_f64, dim_col)
+        end
+        PaintHelpers.fill_rect(canvas, rx0.to_f64, RULER_H.to_f64, 1.5, curtain_h.to_f64, edge_col)
+        PaintHelpers.fill_rect(canvas, (rx1 - 1.5_f32).clamp(1_f32, width - 2.5_f32).to_f64, RULER_H.to_f64, 1.5, curtain_h.to_f64, edge_col)
+      end
+
+      # Frosted top timing ruler strip
+      canvas.save do
+        canvas.translate(1_f32, 1_f32)
+        canvas.backdrop_blur(RULER_BLUR, width - 2_f32, RULER_H - 1_f32)
+      end
+      PaintHelpers.fill_rect(canvas, 1.0, 1.0, (width - 2_f32).to_f64, (RULER_H - 1_f32).to_f64, ruler_tint)
+      PaintHelpers.fill_rect(canvas, 1.0, (RULER_H - 1_f32).to_f64, (width - 2_f32).to_f64, 1.0, @palette.border)
+      ticks.times do |step|
+        gx = 1_f32 + ((width - 2_f32) * step / ticks.to_f32)
+        t_ms = vis_start + vis_dur * step / ticks.to_f64
+        PaintHelpers.paint_text_shadowed(canvas, PaintHelpers.format_duration_ms(t_ms), (gx + 4_f32).to_f64, 2.5, 80.0, @mono, 9.5_f32, @palette.muted, shadow)
       end
 
       if zoomed
         bar_y = height - SCROLL_H - 1_f32
-        PaintHelpers.fill_rect(canvas, 1.0, bar_y.to_f64, (width - 2_f32).to_f64, SCROLL_H.to_f64, ruler_bg)
+        PaintHelpers.fill_rect(canvas, 1.0, bar_y.to_f64, (width - 2_f32).to_f64, SCROLL_H.to_f64, ruler_tint)
         thumb_w = ((vis_dur / @span_ms) * (width - 2_f32)).to_f32.clamp(18_f32, width - 2_f32)
         thumb_x = 1_f32 + ((@pan_ms / @span_ms) * (width - 2_f32)).to_f32
         PaintHelpers.fill_rect(canvas, thumb_x.clamp(1_f32, width - 1_f32 - thumb_w).to_f64, (bar_y + 1_f32).to_f64,
           thumb_w.to_f64, (SCROLL_H - 2_f32).to_f64, @palette.cyan.with_alpha(0.8_f32))
       end
+
+      PaintHelpers.stroke_rect(canvas, 0.0, 0.0, width.to_f64, height.to_f64, @palette.border, 1.0)
     end
 
     private def draw_trend_line(
@@ -349,6 +389,7 @@ module Garnet::UI::Charts
       usable_h : Float32,
       vis_start : Float64,
       vis_dur : Float64,
+      shadow : Garnet::Color,
     ) : Nil
       tcol = @trend_color || return
       max_trend = @buckets.max_of?(&.trend_value) || 0.0
@@ -357,6 +398,7 @@ module Garnet::UI::Charts
       plot_h = (usable_h - 4_f32).clamp(6_f32, usable_h)
       xs = Array(Float32).new(@buckets.size)
       ys = Array(Float32).new(@buckets.size)
+      min_cy = plot_bottom
       hovered_pt : Tuple(Float64, Float64)? = nil
 
       @buckets.each_with_index do |b, idx|
@@ -367,10 +409,23 @@ module Garnet::UI::Charts
         cy = (plot_bottom - 2_f32 - (ratio * plot_h).to_f32).clamp(top_y + 4_f32, plot_bottom - 2_f32)
         xs << cx
         ys << cy
+        min_cy = cy if cy < min_cy
         hovered_pt = {cx.to_f64, cy.to_f64} if @hovered_bucket == idx
       end
 
       return if xs.size < 2
+      if plot_bottom - min_cy > 3_f32
+        trend_grad = Graphics::LinearGradient.new(
+          0_f32, min_cy, 0_f32, plot_bottom,
+          [
+            Graphics::GradientStop.new(0.0_f32, tcol.with_alpha(0.18_f32)),
+            Graphics::GradientStop.new(0.75_f32, tcol.with_alpha(0.04_f32)),
+            Graphics::GradientStop.new(1.0_f32, tcol.with_alpha(0.0_f32)),
+          ]
+        )
+        PaintHelpers.fill_area_strip(canvas, xs, ys, plot_bottom, tcol, gradient: trend_grad)
+      end
+
       halo = dark? ? Palette.rgba(0x060910, 0.78_f32) : Palette.rgba(0xffffff, 0.85_f32)
       PaintHelpers.stroke_polyline(canvas, xs, ys, 3.4_f32, halo)
       PaintHelpers.stroke_polyline(canvas, xs, ys, 1.8_f32, tcol)
@@ -381,7 +436,7 @@ module Garnet::UI::Charts
       end
 
       if lbl = @trend_peak_label
-        PaintHelpers.paint_text_right(canvas, lbl, (width - 8_f32).to_f64, (top_y + 3_f32).to_f64, @mono, 9_f32, tcol)
+        PaintHelpers.paint_text_right_shadowed(canvas, lbl, (width - 8_f32).to_f64, (top_y + 3_f32).to_f64, @mono, 9_f32, tcol, shadow)
       end
     end
   end

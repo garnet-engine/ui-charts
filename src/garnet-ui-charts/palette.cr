@@ -238,7 +238,7 @@ module Garnet::UI::Charts
           rec.stroke(P.round_rect(0.5, 0.5, width - 1.0, height - 1.0, radius.to_f64), color, Stroke.new(width: 1.0))
         end
         @@cache_lock.synchronize do
-          @@card_border_cache.clear if @@card_border_cache.size >= 32
+          @@card_border_cache.clear if @@card_border_cache.size >= 128
           @@card_border_cache[key] = cached
         end
       end
@@ -267,7 +267,7 @@ module Garnet::UI::Charts
         end
         mesh = Graphics::Mesh.new(pos, Graphics::Stream(Float32).new(uvs), built.indices)
         @@cache_lock.synchronize do
-          @@card_mesh_cache.clear if @@card_mesh_cache.size >= 32
+          @@card_mesh_cache.clear if @@card_mesh_cache.size >= 128
           @@card_mesh_cache[key] = mesh
         end
       end
@@ -277,6 +277,94 @@ module Garnet::UI::Charts
     def self.fill_card_gradient(canvas : Graphics::Recorder, width : Float32, height : Float32, gradient : Graphics::Gradient, radius : Float32 = 10_f32) : Nil
       mesh = card_mesh(width, height, radius) || return
       canvas.draw_mesh(mesh, Graphics::Material.new(Graphics::TextureRegion.new(Graphics::Drawing.white), gradient: gradient))
+    end
+
+    def self.fill_rounded_rect(canvas : Graphics::Recorder, x : Float64, y : Float64, w : Float64, h : Float64, color : Garnet::Color, radius : Float32 = 6_f32) : Nil
+      wf = w.to_f32
+      hf = h.to_f32
+      return unless wf > 2_f32 && hf > 2_f32
+      r = {radius, {wf, hf}.min * 0.48_f32}.min
+      mesh = card_mesh(wf, hf, r)
+      canvas.save do
+        canvas.translate(x.to_f32, y.to_f32)
+        if m = mesh
+          canvas.draw_mesh(m, Graphics::Material.new(Graphics::TextureRegion.new(Graphics::Drawing.white), tint: color))
+        else
+          fill_rect(canvas, 0.0, 0.0, w, h, color)
+        end
+      end
+    end
+
+    def self.fill_rounded_rect_gradient(canvas : Graphics::Recorder, x : Float64, y : Float64, w : Float64, h : Float64, gradient : Graphics::Gradient, radius : Float32 = 6_f32) : Nil
+      wf = w.to_f32
+      hf = h.to_f32
+      return unless wf > 2_f32 && hf > 2_f32
+      r = {radius, {wf, hf}.min * 0.48_f32}.min
+      mesh = card_mesh(wf, hf, r)
+      canvas.save do
+        canvas.translate(x.to_f32, y.to_f32)
+        if m = mesh
+          canvas.draw_mesh(m, Graphics::Material.new(Graphics::TextureRegion.new(Graphics::Drawing.white), gradient: gradient))
+        else
+          fill_rect_gradient(canvas, 0.0, 0.0, w, h, gradient)
+        end
+      end
+    end
+
+    def self.stroke_rounded_rect(canvas : Graphics::Recorder, x : Float64, y : Float64, w : Float64, h : Float64, color : Garnet::Color, radius : Float32 = 6_f32) : Nil
+      wf = w.to_f32
+      hf = h.to_f32
+      return unless wf > 2_f32 && hf > 2_f32
+      r = {radius, {wf, hf}.min * 0.48_f32}.min
+      canvas.save do
+        canvas.translate(x.to_f32, y.to_f32)
+        paint_card_border(canvas, wf, hf, color, radius: r)
+      end
+    end
+
+    def self.format_compact_count(v : Float64) : String
+      return "0" unless v.finite? && v > 0.0
+      if v >= 1_000_000_000.0
+        "#{(v / 1_000_000_000.0).round(1)}B"
+      elsif v >= 1_000_000.0
+        "#{(v / 1_000_000.0).round(1)}M"
+      elsif v >= 1_000.0
+        "#{(v / 1_000.0).round(1)}K"
+      else
+        v.round(0).to_i64.to_s
+      end
+    end
+
+    TOOLTIP_GLASS_BLUR = Graphics::BackdropBlur.new(7.0_f32)
+
+    # Paints a rounded frosted-glass tooltip card directly on a chart canvas
+    # matching `HoverPopover.glass_box` (backdrop blur + translucent tint + crisp border).
+    def self.paint_glass_tooltip_box(
+      canvas : Graphics::Recorder,
+      x : Float64,
+      y : Float64,
+      w : Float64,
+      h : Float64,
+      palette : Palette,
+      *,
+      radius : Float32 = 8_f32,
+    ) : Nil
+      wf = w.to_f32
+      hf = h.to_f32
+      return unless wf > 2_f32 && hf > 2_f32
+      dark = palette.surface.red < 0.2_f32
+      fill = palette.tooltip_bg.with_alpha(dark ? 0.78_f32 : 0.84_f32)
+      mesh = card_mesh(wf, hf, radius)
+      canvas.save do
+        canvas.translate(x.to_f32, y.to_f32)
+        canvas.backdrop_blur(TOOLTIP_GLASS_BLUR, wf, hf, mesh: mesh)
+        if m = mesh
+          canvas.draw_mesh(m, Graphics::Material.new(Graphics::TextureRegion.new(Graphics::Drawing.white), tint: fill))
+        else
+          fill_rect(canvas, 0.0, 0.0, w, h, fill)
+        end
+        paint_card_border(canvas, wf, hf, palette.border, radius: radius)
+      end
     end
 
     # Fast GPU quad rectangle filled with a `Graphics::Gradient` in normalized `0..1` quad space.
