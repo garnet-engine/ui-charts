@@ -488,4 +488,92 @@ describe Garnet::UI::Charts do
       glass_root.close
     end
   end
+
+  it "supports optional drag range selection on TimeSeriesChart and HeatmapChart (disabled by default)" do
+    family = chart_test_font
+    pal = C::Palette.dark
+    end_ms = 1_700_000_060_000_i64
+    win_ms = 60_000_i64
+    start_ms = end_ms - win_ms
+
+    # Default TimeSeriesChart has no drag cursor hint or range selection
+    plain = C::TimeSeriesChart.new("Plain", family)
+    plain.entity[Garnet::UI::CursorHint]?.should be_nil
+
+    # Opt-in TimeSeriesChart invokes on_range_select and on_drag_change
+    selected : Tuple(Int64, Int64)? = nil
+    drag_events = [] of Bool
+    ts_chart = C::TimeSeriesChart.new(
+      "CPU",
+      family,
+      on_range_select: ->(s : Int64, e : Int64) { selected = {s, e} },
+      on_drag_change: ->(active : Bool) { drag_events << active },
+    )
+    ts_chart.entity[Garnet::UI::CursorHint]?.should_not be_nil
+    ts_chart.update(
+      [C::Series.new("cpu", pal.cyan, [10.0, 40.0, 25.0])],
+      timestamps_ms: [start_ms + 5_000_i64, start_ms + 30_000_i64, end_ms],
+      window_ms: win_ms,
+      window_end_ms: end_ms,
+    )
+
+    root = Garnet::UI::Root.new(ts_chart.entity)
+    router = Garnet::UI::Router.new
+    begin
+      frame = root.layout(600_f32, 200_f32)
+      base_ops = count_ops(frame.drawing)
+      router.present(frame)
+
+      router.move(150_f32, 100_f32)
+      router.down
+      router.move(450_f32, 100_f32)
+      drag_frame = root.layout(600_f32, 200_f32)
+      count_ops(drag_frame.drawing).should be > base_ops
+      router.up
+
+      drag_events.should eq([true, false])
+      sel = selected.should_not be_nil
+      sel[0].should be_close(start_ms + 15_000_i64, 1_500_i64)
+      sel[1].should be_close(start_ms + 45_000_i64, 1_500_i64)
+    ensure
+      router.close
+      root.close
+    end
+
+    # Opt-in HeatmapChart invokes on_range_select on drag
+    hm_selected : Tuple(Int64, Int64)? = nil
+    hm_chart = C::HeatmapChart.new(
+      "Latency",
+      family,
+      on_range_select: ->(s : Int64, e : Int64) { hm_selected = {s, e} },
+    )
+    hm_chart.update(
+      [
+        C::HeatmapColumn.new(start_ms + 10_000_i64, [2_u64, 4_u64]),
+        C::HeatmapColumn.new(end_ms - 10_000_i64, [1_u64, 6_u64]),
+      ],
+      [10.0],
+      window_ms: win_ms,
+      window_end_ms: end_ms,
+    )
+
+    hm_root = Garnet::UI::Root.new(hm_chart.entity)
+    hm_router = Garnet::UI::Router.new
+    begin
+      frame = hm_root.layout(600_f32, 200_f32)
+      hm_router.present(frame)
+      hm_router.move(300_f32, 100_f32)
+      hm_router.down
+      hm_router.move(120_f32, 100_f32) # right-to-left drag also supported
+      hm_router.up
+
+      hsel = hm_selected.should_not be_nil
+      hsel[0].should be < hsel[1]
+      hsel[0].should be_close(start_ms + 12_000_i64, 1_500_i64)
+      hsel[1].should be_close(start_ms + 30_000_i64, 1_500_i64)
+    ensure
+      hm_router.close
+      hm_root.close
+    end
+  end
 end
