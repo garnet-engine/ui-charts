@@ -96,7 +96,7 @@ module Garnet::UI::Charts
       ))
       @entity << Interactive.new
       @entity << Semantics.new(:status, @title, test_id: test_id)
-      @entity << ContentPaint.new { |canvas, w, h| paint(canvas, w, h) }
+      @entity << ContentPaint.new { |canvas, width, paint_height| paint(canvas, width, paint_height) }
     end
 
     def palette=(@palette : Palette) : Nil
@@ -174,32 +174,7 @@ module Garnet::UI::Charts
         base_y = h - 2.0
         sh = {base_y - sy - 8.0, 18.0}.max
         if sw > 24.0
-          min_v = @sparkline.min
-          max_v = @sparkline.max
-          span = max_v > min_v ? (max_v - min_v) : 1.0
-          step_x = sw / (@sparkline.size - 1).to_f64
-
-          n = @sparkline.size
-          xs = Array(Float32).new(n)
-          ys = Array(Float32).new(n)
-          top_y = base_y.to_f32
-          ts = @timestamps_ms
-          win_ms = @window_ms
-          use_time_x = !!(ts && win_ms && win_ms > 0 && ts.size == n && ts.last > 0)
-          end_ts = use_time_x ? ts.not_nil!.last : 0_i64
-          start_ts = use_time_x ? (end_ts - win_ms.not_nil!) : 0_i64
-          @sparkline.each_with_index do |v, i|
-            px = if use_time_x && ts
-                   frac_x = ((ts.unsafe_fetch(i) - start_ts).to_f64 / win_ms.not_nil!.to_f64).clamp(0.0, 1.0)
-                   (sx + frac_x * sw).to_f32
-                 else
-                   (sx + i.to_f64 * step_x).to_f32
-                 end
-            py = (sy + sh - ((v - min_v) / span) * sh).to_f32
-            xs << px
-            ys << py
-            top_y = py if py < top_y
-          end
+          xs, ys, top_y = sparkline_points(sx, sw, sy, base_y, sh)
 
           if blur = @backdrop_blur
             card_mesh = PaintHelpers.card_mesh(width, height, radius: 10_f32)
@@ -232,10 +207,41 @@ module Garnet::UI::Charts
       # Layer 4: Crisp card border on top of the edge-to-edge chart
       PaintHelpers.paint_card_border(canvas, width, height, @palette.border, radius: 10_f32)
 
-      # Layer 5: Overlaid KPI typography
-      PaintHelpers.paint_text(canvas, @title.upcase, 15.0, 13.0, w - 30.0, @family, 9.5_f32, @palette.muted)
-      PaintHelpers.paint_text(canvas, @value, 15.0, 31.0, w - 30.0, @mono, 21.5_f32, @palette.text)
-      PaintHelpers.paint_text(canvas, @subtitle, 15.0, h - 24.0, w - 30.0, @mono, 10.0_f32, @palette.muted) unless @subtitle.empty?
+      # Layer 5: Overlaid KPI typography with subtle drop shadow over glass/blur
+      shadow = PaintHelpers.text_shadow_color(@palette)
+      PaintHelpers.paint_text_shadowed(canvas, @title.upcase, 15.0, 13.0, w - 30.0, @family, 9.5_f32, @palette.muted, shadow)
+      PaintHelpers.paint_text_shadowed(canvas, @value, 15.0, 31.0, w - 30.0, @mono, 21.5_f32, @palette.text, shadow)
+      PaintHelpers.paint_text_shadowed(canvas, @subtitle, 15.0, h - 24.0, w - 30.0, @mono, 10.0_f32, @palette.muted, shadow) unless @subtitle.empty?
+    end
+
+    private def sparkline_points(sx, sw, sy, base_y, sh)
+      min_v = @sparkline.min
+      max_v = @sparkline.max
+      span = max_v > min_v ? (max_v - min_v) : 1.0
+      step_x = sw / (@sparkline.size - 1).to_f64
+
+      n = @sparkline.size
+      xs = Array(Float32).new(n)
+      ys = Array(Float32).new(n)
+      top_y = base_y.to_f32
+      ts = @timestamps_ms
+      win_ms = @window_ms || 0_i64
+      use_time_x = !!(ts && win_ms > 0 && ts.size == n && ts.last > 0)
+      end_ts = use_time_x && ts ? ts.last : 0_i64
+      start_ts = use_time_x ? (end_ts - win_ms) : 0_i64
+      @sparkline.each_with_index do |v, i|
+        px = if use_time_x && ts
+               frac_x = ((ts.unsafe_fetch(i) - start_ts).to_f64 / win_ms.to_f64).clamp(0.0, 1.0)
+               (sx + frac_x * sw).to_f32
+             else
+               (sx + i.to_f64 * step_x).to_f32
+             end
+        py = (sy + sh - ((v - min_v) / span) * sh).to_f32
+        xs << px
+        ys << py
+        top_y = py if py < top_y
+      end
+      {xs, ys, top_y}
     end
   end
 end

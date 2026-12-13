@@ -50,7 +50,7 @@ module Garnet::UI::Charts
             layout = L::Style.new(
               direction: :row,
               align: :center,
-              width: col.width ? L::Length.points(col.width.not_nil!) : nil,
+              width: col.width.try { |size| L::Length.points(size) },
               height: L::Length.points(20_f32),
               grow: col.grow ? 1_f32 : 0_f32,
               shrink: col.grow ? 1_f32 : 0_f32
@@ -59,7 +59,7 @@ module Garnet::UI::Charts
             if col.sortable
               btn = Garnet::UI::Widgets.button(style: Garnet::UI::Style.new(layout: layout))
               btn << Garnet::UI::CursorHint.new(:hand)
-              btn[Garnet::UI::Interactive].state.on(:click) { |ev| ev.defer { on_click.call(ci); nil } }
+              btn[Garnet::UI::Interactive].state.on(:click) { |event| event.defer { on_click.call(ci); nil } }
               btn << Garnet::UI::Widgets.label(
                 Garnet::UI::Label.new(lbl, font, 10.5_f32, fg),
                 Garnet::UI::Style.new(layout: L::Style.new(shrink: 0_f32))

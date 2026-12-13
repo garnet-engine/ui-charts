@@ -11,6 +11,13 @@ GPU-accelerated, interactive data visualization widgets for [Garnet UI](https://
 - `Garnet::UI::Charts::TopologyGrid` — Grouped node/worker status card grid with status indicators, capacity metadata, and per-item progress/queue bars.
 - `Garnet::UI::Charts::MetricCard` — KPI summary card with accent value, subtitle, and optional live sparkline.
 
+- `Garnet::UI::Charts::HeatmapChart` displays bucket counts over a rolling time window. Hover a cell to inspect the count, interval and optional summary.
+- `Garnet::UI::Charts::OverviewStrip` combines stacked activity bands with a trend line and range selection.
+- `Garnet::UI::Charts::FlameTimeline` displays nested spans and highlights their incoming and outgoing flows.
+- `Garnet::UI::Charts::PinnedTable` keeps sortable headers visible as the user scrolls.
+
+For examples of creating charts, supplying samples and handling pointer input, see [the widget specs](spec/charts_spec.cr).
+
 ## Testing
 
 ```sh

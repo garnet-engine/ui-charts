@@ -46,8 +46,8 @@ module Garnet::UI::Charts
     getter pan : Float64 = 0.0 # normalized 0..1 offset back from the right edge (`now`)
     getter window_ns : UInt64? = nil
     getter? paused : Bool = false
-    property hot_threshold_ns : UInt64 = 15_000_000_u64    # 15 ms continuous without yielding -> amber
-    property stall_threshold_ns : UInt64 = 50_000_000_u64  # 50 ms continuous without yielding -> rose
+    property hot_threshold_ns : UInt64 = 15_000_000_u64   # 15 ms continuous without yielding -> amber
+    property stall_threshold_ns : UInt64 = 50_000_000_u64 # 50 ms continuous without yielding -> rose
 
     @family : Text::FontFamily
     @sans : Text::FontFamily
@@ -116,11 +116,11 @@ module Garnet::UI::Charts
       @entity << Interactive.new
       @entity << Semantics.new(:image, @title, test_id: test_id)
       @entity << WheelHandler.event { |wheel| handle_wheel(wheel) }
-      @entity << ContentPaint.new { |canvas, w, h| paint(canvas, w, h) }
+      @entity << ContentPaint.new { |canvas, width, paint_height| paint(canvas, width, paint_height) }
 
       state = @entity[Interactive].state
-      state.on(:pointer_move) do |ev|
-        np = ev.local_position
+      state.on(:pointer_move) do |event|
+        np = event.local_position
         if @hover_pos != np
           @hover_pos = np
           @revision &+= 1
@@ -132,11 +132,11 @@ module Garnet::UI::Charts
           @revision &+= 1
         end
       end
-      state.on(:click) do |ev|
-        if (cb = @on_select_span) && (pt = ev.local_position)
+      state.on(:click) do |event|
+        if (cb = @on_select_span) && (pt = event.local_position)
           if sp = span_at(pt[0].to_f64, pt[1].to_f64)
             selected = sp
-            ev.defer { cb.call(selected); nil }
+            event.defer { cb.call(selected); nil }
           end
         end
       end
@@ -165,19 +165,19 @@ module Garnet::UI::Charts
       @revision &+= 1
     end
 
-    def set_legend(entries : Array(SwimlaneLegendItem)) : Nil
+    def legend=(entries : Array(SwimlaneLegendItem)) : Nil
       @legend = entries
       @custom_legend = true
       @revision &+= 1
     end
 
-    def set_legend(entries : Array(Tuple(String, Garnet::Color))) : Nil
+    def legend=(entries : Array(Tuple(String, Garnet::Color))) : Nil
       @legend = entries.map { |(lbl, col)| SwimlaneLegendItem.new(lbl, col) }
       @custom_legend = true
       @revision &+= 1
     end
 
-    def set_legend(entries : Array(Tuple(String, Garnet::Color, String))) : Nil
+    def legend=(entries : Array(Tuple(String, Garnet::Color, String))) : Nil
       @legend = entries.map { |(lbl, col, desc)| SwimlaneLegendItem.new(lbl, col, desc) }
       @custom_legend = true
       @revision &+= 1
@@ -244,6 +244,285 @@ module Garnet::UI::Charts
       PaintHelpers.paint_card(canvas, width, height, @palette)
       PaintHelpers.paint_text(canvas, @title, 16.0, 14.0, w * 0.45, @family, 12.5_f32, @palette.text)
 
+      hovered_legend = draw_legend(canvas, w)
+
+      pad_l = 132.0
+      pad_r = 52.0
+      pad_t = 56.0
+      pad_b = 24.0
+      pw = {w - pad_l - pad_r, 10.0}.max
+      ph = {h - pad_t - pad_b, 10.0}.max
+
+      if @spans.empty?
+        paint_live_bars(canvas, pad_l, pad_t - 10.0, pw + (pad_r - 18.0), ph + 10.0, h)
+        paint_legend_tooltip(canvas, hovered_legend, w, h) if hovered_legend
+        return
+      end
+
+      lanes, full_end, vis_span, vis_end, vis_start, lane_h, plot_h = visible_window(ph)
+
+      draw_ruler(canvas, pad_l, pad_t, pw, full_end, vis_span, vis_start, plot_h)
+
+      # Right column header ("BUSY")
+      PaintHelpers.paint_text_right(canvas, "ACTIVE", w - 12.0, pad_t - 16.0, @mono, 8.5_f32, @palette.muted)
+
+      lane_index, lane_active_ns, lane_hot = draw_lane_labels(canvas, pad_l, pad_t, pw, lanes, lane_h)
+
+      bg_spans, fg_spans = partition_visible_spans(vis_end, vis_start, lane_index)
+
+      draw_wait_spans(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, lane_h, lane_index, bg_spans)
+
+      draw_active_spans(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, lane_h, lane_index, lane_active_ns, lane_hot, fg_spans)
+
+      draw_activity(canvas, w, pad_t, lanes, vis_span, lane_h, lane_active_ns, lane_hot)
+
+      draw_overlays(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, plot_h)
+
+      hovered_span = draw_hover(canvas, pad_l, pad_t, pw, plot_h)
+
+      footer = span_footer(lanes, full_end, vis_span, hovered_span)
+      PaintHelpers.paint_text(canvas, footer, pad_l, h - 16.0, pw + pad_r - 12.0, @mono, 9.5_f32, hovered_span ? @palette.text : @palette.muted)
+      paint_legend_tooltip(canvas, hovered_legend, w, h) if hovered_legend
+    end
+
+    private def span_footer(lanes, full_end, vis_span, hovered_span)
+      footer = if hs = hovered_span
+                 dur_ns_u64 = hs.end_tick > hs.start_tick ? (hs.end_tick - hs.start_tick) : 0_u64
+                 dur_ns = dur_ns_u64.to_f64
+                 is_fiber = (hs.kind == "fiber" || hs.kind == "work")
+                 kind_lbl = span_kind_label(hs, is_fiber, dur_ns_u64)
+                 rel_ns = {full_end - hs.start_tick.to_f64, 0.0}.max
+                 click_cue = (@on_select_span && is_fiber) ? " · click to inspect" : ""
+                 "[#{hs.lane}] #{kind_lbl}: #{hs.label} · #{format_duration_ns(dur_ns)} (at -#{format_duration_ns(rel_ns)})#{click_cue}"
+               else
+                 "Window: #{format_duration_ns(vis_span)}  ·  #{lanes.size} threads  ·  Zoom #{@zoom.round(1)}x  (scroll to zoom, h-scroll to pan)"
+               end
+      footer
+    end
+
+    private def span_kind_label(hs, is_fiber, dur_ns_u64)
+      kind_lbl = if is_fiber && dur_ns_u64 >= @stall_threshold_ns
+                   "HOT LOOP (unyielding)"
+                 elsif is_fiber && dur_ns_u64 >= @hot_threshold_ns
+                   "Long Fiber (no yield)"
+                 elsif is_fiber
+                   "Fiber"
+                 elsif hs.kind == "evloop" || hs.kind == "wait"
+                   "Wait"
+                 elsif hs.kind == "parked" || hs.kind == "idle"
+                   "Parked"
+                 elsif hs.kind == "steal" || hs.kind == "marker"
+                   "Steal"
+                 else
+                   hs.kind
+                 end
+      kind_lbl
+    end
+
+    private def draw_hover(canvas, pad_l, pad_t, pw, plot_h)
+      # Hover crosshair & hovered span highlight
+      hovered_span : SwimlaneSpan? = nil
+      if hp = @hover_pos
+        hx = hp[0].to_f64
+        hy = hp[1].to_f64
+        if hx >= pad_l && hx <= pad_l + pw && hy >= pad_t && hy <= pad_t + plot_h
+          PaintHelpers.fill_rect(canvas, hx, pad_t, 1.0, plot_h, @palette.text.with_alpha(0.35_f32))
+          if sp = span_at(hx, hy)
+            hovered_span = sp
+            # Outline active span under cursor
+            @painted_spans.reverse_each do |(rx, ry, rw, rh, cand)|
+              if cand == sp && hx >= rx && hx <= rx + rw && hy >= ry && hy <= ry + rh
+                PaintHelpers.stroke_rect(canvas, rx, ry, rw, rh, @palette.text, 1.4)
+                break
+              end
+            end
+          end
+        end
+      end
+      hovered_span
+    end
+
+    private def draw_overlays(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, plot_h) : Nil
+      # Pass 3: Global vertical overlay bands (e.g. GC Stop-The-World pauses)
+      @overlay_bands.each do |band_start, band_end|
+        next if band_end.to_f64 < vis_start || band_start.to_f64 > vis_end
+        x1 = pad_l + ((band_start.to_f64.clamp(vis_start, vis_end) - vis_start) / vis_span) * pw
+        x2 = pad_l + ((band_end.to_f64.clamp(vis_start, vis_end) - vis_start) / vis_span) * pw
+        bw = {x2 - x1, 2.5}.max
+        PaintHelpers.fill_rect(canvas, x1, pad_t, bw, plot_h, @palette.rose.with_alpha(0.28_f32))
+        PaintHelpers.fill_rect(canvas, x1, pad_t - 2.0, bw, 3.0, @palette.rose)
+      end
+    end
+
+    private def draw_activity(canvas, w, pad_t, lanes, vis_span, lane_h, lane_active_ns, lane_hot) : Nil
+      # Per-lane active % readout along the right margin
+      lanes.each_with_index do |_lane, idx|
+        y = pad_t + idx.to_f64 * lane_h
+        pct = (lane_active_ns[idx] / vis_span * 100.0).clamp(0.0, 100.0)
+        pct_txt = if pct >= 10.0
+                    "#{pct.round(0).to_i}%"
+                  elsif pct >= 0.1
+                    "#{pct.round(1)}%"
+                  elsif lane_active_ns[idx] > 0.0
+                    "<0.1%"
+                  else
+                    "0%"
+                  end
+        pct_col = if lane_hot[idx] || pct >= 70.0
+                    @palette.amber
+                  elsif pct >= 1.0
+                    @palette.emerald
+                  else
+                    @palette.muted
+                  end
+        PaintHelpers.paint_text_right(canvas, pct_txt, w - 12.0, y + (lane_h - 10.5) / 2.0, @mono, 9.5_f32, pct_col)
+      end
+    end
+
+    private def draw_active_spans(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, lane_h, lane_index, lane_active_ns, lane_hot, fg_spans) : Nil
+      # Pass 2: Active fiber execution blocks & steal markers drawn crisply on top
+      fg_spans.each do |span|
+        idx = lane_index[span.lane]
+        y = pad_t + idx.to_f64 * lane_h + 3.0
+        bh = lane_h - 6.0
+        s_clamped = span.start_tick.to_f64.clamp(vis_start, vis_end)
+        e_clamped = span.end_tick.to_f64.clamp(vis_start, vis_end)
+        x1 = pad_l + ((s_clamped - vis_start) / vis_span) * pw
+        x2 = pad_l + ((e_clamped - vis_start) / vis_span) * pw
+
+        if span.kind == "steal" || span.kind == "marker"
+          bw = 3.0
+          PaintHelpers.fill_rect(canvas, x1, y - 1.5, bw, bh + 3.0, @palette.violet)
+          @painted_spans << {x1 - 2.0, y - 2.0, 7.0, bh + 4.0, span}
+        else
+          lane_active_ns[idx] += {e_clamped - s_clamped, 0.0}.max
+          bw = {x2 - x1, 3.0}.max
+          full_dur_ns = span.end_tick > span.start_tick ? (span.end_tick - span.start_tick) : 0_u64
+          is_fiber = (span.kind == "fiber" || span.kind == "work")
+          is_stall = is_fiber && full_dur_ns >= @stall_threshold_ns
+          is_hot = is_fiber && full_dur_ns >= @hot_threshold_ns
+          lane_hot[idx] = true if is_hot
+
+          paint_fiber(canvas, x1, y, bw, bh, span, is_fiber, is_hot, is_stall, full_dur_ns)
+          @painted_spans << {x1, y, bw, bh, span}
+        end
+      end
+    end
+
+    private def paint_fiber(canvas, x1, y, bw, bh, span, is_fiber, is_hot, is_stall, full_dur_ns) : Nil
+      col = if is_hot
+              @palette.amber
+            elsif is_fiber
+              @palette.emerald
+            else
+              @palette.amber
+            end
+      PaintHelpers.fill_rect(canvas, x1, y, bw, bh, col)
+      if is_stall
+        PaintHelpers.stroke_rect(canvas, x1, y, bw, bh, @palette.text.with_alpha(0.65_f32), 1.4)
+      elsif is_hot
+        PaintHelpers.stroke_rect(canvas, x1, y, bw, bh, @palette.text.with_alpha(0.30_f32), 1.0)
+      end
+      if bw > 44.0
+        bar_txt = is_hot ? "! #{span.label} (#{format_duration_ns(full_dur_ns.to_f64)})" : span.label
+        chars = ((bw - 8.0) / 6.2).to_i32.clamp(1, bar_txt.size)
+        PaintHelpers.paint_text(canvas, bar_txt[0, chars], x1 + 4.0, y + (bh - 10.0) / 2.0, bw - 8.0, @mono, 9.0_f32, @palette.tooltip_bg)
+      end
+    end
+
+    private def draw_wait_spans(canvas, pad_l, pad_t, pw, vis_span, vis_end, vis_start, lane_h, lane_index, bg_spans) : Nil
+      # Pass 1: Low-profile wait / parked baselines so idle time recedes cleanly
+      bg_spans.each do |span|
+        idx = lane_index[span.lane]
+        y = pad_t + idx.to_f64 * lane_h + 3.0
+        bh = lane_h - 6.0
+        s_clamped = span.start_tick.to_f64.clamp(vis_start, vis_end)
+        e_clamped = span.end_tick.to_f64.clamp(vis_start, vis_end)
+        x1 = pad_l + ((s_clamped - vis_start) / vis_span) * pw
+        x2 = pad_l + ((e_clamped - vis_start) / vis_span) * pw
+        bw = {x2 - x1, 1.5}.max
+
+        is_parked = (span.kind == "parked" || span.kind == "idle")
+        strip_h = is_parked ? {bh * 0.28, 4.0}.max : {bh * 0.36, 5.0}.max
+        strip_y = y + bh - strip_h
+        col = is_parked ? @palette.muted.with_alpha(0.24_f32) : @palette.cyan.with_alpha(0.32_f32)
+        PaintHelpers.fill_rect(canvas, x1, strip_y, bw, strip_h, col)
+        @painted_spans << {x1, y, bw, bh, span}
+      end
+    end
+
+    private def partition_visible_spans(vis_end, vis_start, lane_index)
+      # Partition visible spans into background (wait/idle) and foreground (active fiber/steal)
+      bg_spans = [] of SwimlaneSpan
+      fg_spans = [] of SwimlaneSpan
+      @spans.each do |span|
+        next unless lane_index.has_key?(span.lane)
+        next if span.end_tick.to_f64 < vis_start || span.start_tick.to_f64 > vis_end
+        if span.kind == "evloop" || span.kind == "wait" || span.kind == "parked" || span.kind == "idle"
+          bg_spans << span
+        else
+          fg_spans << span
+        end
+      end
+      {bg_spans, fg_spans}
+    end
+
+    private def draw_lane_labels(canvas, pad_l, pad_t, pw, lanes, lane_h)
+      lane_index = {} of String => Int32
+      lane_active_ns = Array(Float64).new(lanes.size, 0.0)
+      lane_hot = Array(Bool).new(lanes.size, false)
+      lanes.each_with_index do |lane, idx|
+        lane_index[lane] = idx
+        y = pad_t + idx.to_f64 * lane_h
+        PaintHelpers.fill_rect(canvas, pad_l, y + 2.0, pw, lane_h - 4.0, @palette.surface_inner)
+        short = lane.size > 16 ? "#{lane[0, 15]}…" : lane
+        PaintHelpers.paint_text_right(canvas, short, pad_l - 8.0, y + (lane_h - 11.0) / 2.0, @mono, 9.5_f32, @palette.text)
+      end
+      {lane_index, lane_active_ns, lane_hot}
+    end
+
+    private def draw_ruler(canvas, pad_l, pad_t, pw, full_end, vis_span, vis_start, plot_h) : Nil
+      # Top time axis ruler + subtle vertical gridlines
+      ticks = 4
+      (0..ticks).each do |i|
+        frac = i.to_f64 / ticks.to_f64
+        gx = pad_l + frac * pw
+        tick_t = vis_start + frac * vis_span
+        rel_ns = full_end - tick_t
+        lbl = rel_ns <= 500.0 ? (@paused ? "0ms" : "now") : "-#{format_duration_ns(rel_ns)}"
+        PaintHelpers.fill_rect(canvas, gx, pad_t - 3.0, 1.0, plot_h + 3.0, @palette.grid)
+        if i == 0
+          PaintHelpers.paint_text(canvas, lbl, gx, pad_t - 16.0, 60.0, @mono, 9.0_f32, @palette.muted)
+        elsif i == ticks
+          PaintHelpers.paint_text_right(canvas, lbl, gx, pad_t - 16.0, @mono, 9.0_f32, rel_ns <= 500.0 ? @palette.cyan : @palette.muted)
+        else
+          PaintHelpers.paint_text_centered(canvas, lbl, gx, pad_t - 16.0, @mono, 9.0_f32, @palette.muted)
+        end
+      end
+    end
+
+    private def visible_window(ph)
+      lanes = @spans.map(&.lane).uniq!.sort!.first(12)
+      data_max = @spans.max_of(&.end_tick)
+      full_end_u64 = @anchor_tick.try { |a| a > data_max ? a : data_max } || data_max
+      full_end = full_end_u64.to_f64
+      full_start = if win = @window_ns
+                     (full_end_u64 > win ? (full_end_u64 - win) : 0_u64).to_f64
+                   else
+                     @spans.min_of(&.start_tick).to_f64
+                   end
+      full_span = {full_end - full_start, 1.0}.max
+
+      vis_span = full_span / @zoom
+      vis_end = full_end - @pan * full_span
+      vis_start = vis_end - vis_span
+
+      lane_h = (ph / {lanes.size, 1}.max.to_f64).clamp(18.0, 32.0)
+      plot_h = lanes.size.to_f64 * lane_h
+      {lanes, full_end, vis_span, vis_end, vis_start, lane_h, plot_h}
+    end
+
+    private def draw_legend(canvas, w)
       # Legend top-right (with hover hitboxes for detailed tooltips)
       hovered_legend : Tuple(Float64, Float64, Float64, Float64, SwimlaneLegendItem)? = nil
       lx = w - 16.0
@@ -269,227 +548,7 @@ module Garnet::UI::Charts
         PaintHelpers.fill_circle(canvas, lx - lw - 7.5, 20.5, 3.5, item.color)
         lx = item_x - 10.0
       end
-
-      pad_l = 132.0
-      pad_r = 52.0
-      pad_t = 56.0
-      pad_b = 24.0
-      pw = {w - pad_l - pad_r, 10.0}.max
-      ph = {h - pad_t - pad_b, 10.0}.max
-
-      if @spans.empty?
-        paint_live_bars(canvas, pad_l, pad_t - 10.0, pw + (pad_r - 18.0), ph + 10.0, h)
-        paint_legend_tooltip(canvas, hovered_legend, w, h) if hovered_legend
-        return
-      end
-
-      lanes = @spans.map(&.lane).uniq!.sort!.first(12)
-      data_max = @spans.max_of(&.end_tick)
-      full_end_u64 = @anchor_tick.try { |a| a > data_max ? a : data_max } || data_max
-      full_end = full_end_u64.to_f64
-      full_start = if win = @window_ns
-                     (full_end_u64 > win ? (full_end_u64 - win) : 0_u64).to_f64
-                   else
-                     @spans.min_of(&.start_tick).to_f64
-                   end
-      full_span = {full_end - full_start, 1.0}.max
-
-      vis_span = full_span / @zoom
-      vis_end = full_end - @pan * full_span
-      vis_start = vis_end - vis_span
-
-      lane_h = (ph / {lanes.size, 1}.max.to_f64).clamp(18.0, 32.0)
-      plot_h = lanes.size.to_f64 * lane_h
-
-      # Top time axis ruler + subtle vertical gridlines
-      ticks = 4
-      (0..ticks).each do |i|
-        frac = i.to_f64 / ticks.to_f64
-        gx = pad_l + frac * pw
-        tick_t = vis_start + frac * vis_span
-        rel_ns = full_end - tick_t
-        lbl = rel_ns <= 500.0 ? (@paused ? "0ms" : "now") : "-#{format_duration_ns(rel_ns)}"
-        PaintHelpers.fill_rect(canvas, gx, pad_t - 3.0, 1.0, plot_h + 3.0, @palette.grid)
-        if i == 0
-          PaintHelpers.paint_text(canvas, lbl, gx, pad_t - 16.0, 60.0, @mono, 9.0_f32, @palette.muted)
-        elsif i == ticks
-          PaintHelpers.paint_text_right(canvas, lbl, gx, pad_t - 16.0, @mono, 9.0_f32, rel_ns <= 500.0 ? @palette.cyan : @palette.muted)
-        else
-          PaintHelpers.paint_text_centered(canvas, lbl, gx, pad_t - 16.0, @mono, 9.0_f32, @palette.muted)
-        end
-      end
-
-      # Right column header ("BUSY")
-      PaintHelpers.paint_text_right(canvas, "ACTIVE", w - 12.0, pad_t - 16.0, @mono, 8.5_f32, @palette.muted)
-
-      lane_index = {} of String => Int32
-      lane_active_ns = Array(Float64).new(lanes.size, 0.0)
-      lane_hot = Array(Bool).new(lanes.size, false)
-      lanes.each_with_index do |lane, idx|
-        lane_index[lane] = idx
-        y = pad_t + idx.to_f64 * lane_h
-        PaintHelpers.fill_rect(canvas, pad_l, y + 2.0, pw, lane_h - 4.0, @palette.surface_inner)
-        short = lane.size > 16 ? "#{lane[0, 15]}…" : lane
-        PaintHelpers.paint_text_right(canvas, short, pad_l - 8.0, y + (lane_h - 11.0) / 2.0, @mono, 9.5_f32, @palette.text)
-      end
-
-      # Partition visible spans into background (wait/idle) and foreground (active fiber/steal)
-      bg_spans = [] of SwimlaneSpan
-      fg_spans = [] of SwimlaneSpan
-      @spans.each do |sp|
-        next unless lane_index.has_key?(sp.lane)
-        next if sp.end_tick.to_f64 < vis_start || sp.start_tick.to_f64 > vis_end
-        if sp.kind == "evloop" || sp.kind == "wait" || sp.kind == "parked" || sp.kind == "idle"
-          bg_spans << sp
-        else
-          fg_spans << sp
-        end
-      end
-
-      # Pass 1: Low-profile wait / parked baselines so idle time recedes cleanly
-      bg_spans.each do |sp|
-        idx = lane_index[sp.lane]
-        y = pad_t + idx.to_f64 * lane_h + 3.0
-        bh = lane_h - 6.0
-        s_clamped = sp.start_tick.to_f64.clamp(vis_start, vis_end)
-        e_clamped = sp.end_tick.to_f64.clamp(vis_start, vis_end)
-        x1 = pad_l + ((s_clamped - vis_start) / vis_span) * pw
-        x2 = pad_l + ((e_clamped - vis_start) / vis_span) * pw
-        bw = {x2 - x1, 1.5}.max
-
-        is_parked = (sp.kind == "parked" || sp.kind == "idle")
-        strip_h = is_parked ? {bh * 0.28, 4.0}.max : {bh * 0.36, 5.0}.max
-        strip_y = y + bh - strip_h
-        col = is_parked ? @palette.muted.with_alpha(0.24_f32) : @palette.cyan.with_alpha(0.32_f32)
-        PaintHelpers.fill_rect(canvas, x1, strip_y, bw, strip_h, col)
-        @painted_spans << {x1, y, bw, bh, sp}
-      end
-
-      # Pass 2: Active fiber execution blocks & steal markers drawn crisply on top
-      fg_spans.each do |sp|
-        idx = lane_index[sp.lane]
-        y = pad_t + idx.to_f64 * lane_h + 3.0
-        bh = lane_h - 6.0
-        s_clamped = sp.start_tick.to_f64.clamp(vis_start, vis_end)
-        e_clamped = sp.end_tick.to_f64.clamp(vis_start, vis_end)
-        x1 = pad_l + ((s_clamped - vis_start) / vis_span) * pw
-        x2 = pad_l + ((e_clamped - vis_start) / vis_span) * pw
-
-        if sp.kind == "steal" || sp.kind == "marker"
-          bw = 3.0
-          PaintHelpers.fill_rect(canvas, x1, y - 1.5, bw, bh + 3.0, @palette.violet)
-          @painted_spans << {x1 - 2.0, y - 2.0, 7.0, bh + 4.0, sp}
-        else
-          lane_active_ns[idx] += {e_clamped - s_clamped, 0.0}.max
-          bw = {x2 - x1, 3.0}.max
-          full_dur_ns = sp.end_tick > sp.start_tick ? (sp.end_tick - sp.start_tick) : 0_u64
-          is_fiber = (sp.kind == "fiber" || sp.kind == "work")
-          is_stall = is_fiber && full_dur_ns >= @stall_threshold_ns
-          is_hot = is_fiber && full_dur_ns >= @hot_threshold_ns
-          lane_hot[idx] = true if is_hot
-
-          col = if is_hot
-                  @palette.amber
-                elsif is_fiber
-                  @palette.emerald
-                else
-                  @palette.amber
-                end
-          PaintHelpers.fill_rect(canvas, x1, y, bw, bh, col)
-          if is_stall
-            PaintHelpers.stroke_rect(canvas, x1, y, bw, bh, @palette.text.with_alpha(0.65_f32), 1.4)
-          elsif is_hot
-            PaintHelpers.stroke_rect(canvas, x1, y, bw, bh, @palette.text.with_alpha(0.30_f32), 1.0)
-          end
-          if bw > 44.0
-            bar_txt = is_hot ? "! #{sp.label} (#{format_duration_ns(full_dur_ns.to_f64)})" : sp.label
-            chars = ((bw - 8.0) / 6.2).to_i32.clamp(1, bar_txt.size)
-            PaintHelpers.paint_text(canvas, bar_txt[0, chars], x1 + 4.0, y + (bh - 10.0) / 2.0, bw - 8.0, @mono, 9.0_f32, @palette.tooltip_bg)
-          end
-          @painted_spans << {x1, y, bw, bh, sp}
-        end
-      end
-
-      # Per-lane active % readout along the right margin
-      lanes.each_with_index do |_lane, idx|
-        y = pad_t + idx.to_f64 * lane_h
-        pct = (lane_active_ns[idx] / vis_span * 100.0).clamp(0.0, 100.0)
-        pct_txt = if pct >= 10.0
-                    "#{pct.round(0).to_i}%"
-                  elsif pct >= 0.1
-                    "#{pct.round(1)}%"
-                  elsif lane_active_ns[idx] > 0.0
-                    "<0.1%"
-                  else
-                    "0%"
-                  end
-        pct_col = if lane_hot[idx] || pct >= 70.0
-                    @palette.amber
-                  elsif pct >= 1.0
-                    @palette.emerald
-                  else
-                    @palette.muted
-                  end
-        PaintHelpers.paint_text_right(canvas, pct_txt, w - 12.0, y + (lane_h - 10.5) / 2.0, @mono, 9.5_f32, pct_col)
-      end
-
-      # Pass 3: Global vertical overlay bands (e.g. GC Stop-The-World pauses)
-      @overlay_bands.each do |gs, ge|
-        next if ge.to_f64 < vis_start || gs.to_f64 > vis_end
-        x1 = pad_l + ((gs.to_f64.clamp(vis_start, vis_end) - vis_start) / vis_span) * pw
-        x2 = pad_l + ((ge.to_f64.clamp(vis_start, vis_end) - vis_start) / vis_span) * pw
-        bw = {x2 - x1, 2.5}.max
-        PaintHelpers.fill_rect(canvas, x1, pad_t, bw, plot_h, @palette.rose.with_alpha(0.28_f32))
-        PaintHelpers.fill_rect(canvas, x1, pad_t - 2.0, bw, 3.0, @palette.rose)
-      end
-
-      # Hover crosshair & hovered span highlight
-      hovered_span : SwimlaneSpan? = nil
-      if hp = @hover_pos
-        hx = hp[0].to_f64
-        hy = hp[1].to_f64
-        if hx >= pad_l && hx <= pad_l + pw && hy >= pad_t && hy <= pad_t + plot_h
-          PaintHelpers.fill_rect(canvas, hx, pad_t, 1.0, plot_h, @palette.text.with_alpha(0.35_f32))
-          if sp = span_at(hx, hy)
-            hovered_span = sp
-            # Outline active span under cursor
-            @painted_spans.reverse_each do |(rx, ry, rw, rh, cand)|
-              if cand == sp && hx >= rx && hx <= rx + rw && hy >= ry && hy <= ry + rh
-                PaintHelpers.stroke_rect(canvas, rx, ry, rw, rh, @palette.text, 1.4)
-                break
-              end
-            end
-          end
-        end
-      end
-
-      footer = if hs = hovered_span
-                 dur_ns_u64 = hs.end_tick > hs.start_tick ? (hs.end_tick - hs.start_tick) : 0_u64
-                 dur_ns = dur_ns_u64.to_f64
-                 is_fiber = (hs.kind == "fiber" || hs.kind == "work")
-                 kind_lbl = if is_fiber && dur_ns_u64 >= @stall_threshold_ns
-                              "HOT LOOP (unyielding)"
-                            elsif is_fiber && dur_ns_u64 >= @hot_threshold_ns
-                              "Long Fiber (no yield)"
-                            elsif is_fiber
-                              "Fiber"
-                            elsif hs.kind == "evloop" || hs.kind == "wait"
-                              "Wait"
-                            elsif hs.kind == "parked" || hs.kind == "idle"
-                              "Parked"
-                            elsif hs.kind == "steal" || hs.kind == "marker"
-                              "Steal"
-                            else
-                              hs.kind
-                            end
-                 rel_ns = {full_end - hs.start_tick.to_f64, 0.0}.max
-                 click_cue = (@on_select_span && is_fiber) ? " · click to inspect" : ""
-                 "[#{hs.lane}] #{kind_lbl}: #{hs.label} · #{format_duration_ns(dur_ns)} (at -#{format_duration_ns(rel_ns)})#{click_cue}"
-               else
-                 "Window: #{format_duration_ns(vis_span)}  ·  #{lanes.size} threads  ·  Zoom #{@zoom.round(1)}x  (scroll to zoom, h-scroll to pan)"
-               end
-      PaintHelpers.paint_text(canvas, footer, pad_l, h - 16.0, pw + pad_r - 12.0, @mono, 9.5_f32, hovered_span ? @palette.text : @palette.muted)
-      paint_legend_tooltip(canvas, hovered_legend, w, h) if hovered_legend
+      hovered_legend
     end
 
     private def paint_legend_tooltip(canvas : Graphics::Recorder,
@@ -497,7 +556,7 @@ module Garnet::UI::Charts
                                      card_w : Float64, card_h : Float64) : Nil
       item = hit[4]
       desc = item.description
-      return unless desc && !desc.empty?
+      return if !desc || desc.empty?
 
       HoverPopover.paint_on_canvas(
         canvas,

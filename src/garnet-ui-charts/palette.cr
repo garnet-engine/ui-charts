@@ -24,7 +24,7 @@ module Garnet::UI::Charts
       @border = Palette.rgb(0x222d40),
       @grid = Palette.rgba(0x2b3952, 0.45_f32),
       @text = Palette.rgb(0xeef2f9),
-      @muted = Palette.rgb(0x7c8ca6),
+      @muted = Palette.rgb(0xa6b5cc),
       @crosshair = Palette.rgba(0x7dd3fc, 0.55_f32),
       @tooltip_bg = Palette.rgba(0x0b1019, 0.95_f32),
       @cyan = Palette.rgb(0x38bdf8),
@@ -49,7 +49,7 @@ module Garnet::UI::Charts
         border: rgb(0xdce3ee),
         grid: rgba(0xcbd5e1, 0.65_f32),
         text: rgb(0x0f172a),
-        muted: rgb(0x64748b),
+        muted: rgb(0x475569),
         crosshair: rgba(0x0284c7, 0.55_f32),
         tooltip_bg: rgba(0xffffff, 0.96_f32),
         cyan: rgb(0x0284c7),
@@ -125,7 +125,7 @@ module Garnet::UI::Charts
     @@card_fill_cache = {} of Tuple(Int32, Int32, Int32, Garnet::Color) => Graphics::Drawing
     @@card_border_cache = {} of Tuple(Int32, Int32, Int32, Garnet::Color) => Graphics::Drawing
     @@card_mesh_cache = {} of Tuple(Int32, Int32, Int32) => Graphics::Mesh
-    @@cache_lock = Sync::Mutex.new
+    @@cache_lock = Thread::Mutex.new
     @@msdf_cache = UI::MsdfAtlasCache.new
 
     UNIT_CIRCLE = begin
@@ -173,9 +173,9 @@ module Garnet::UI::Charts
     end
 
     def self.truncate_text(text : String, max_width : Float32, size : Float32) : String?
-      return nil if text.empty? || max_width <= 8_f32
+      return if text.empty? || max_width <= 8_f32
       max_chars = (max_width / (size * 0.56_f32)).to_i
-      return nil if max_chars < 2
+      return if max_chars < 2
       text.size > max_chars ? "#{text[0, max_chars - 1]}…" : text
     end
 
@@ -249,12 +249,12 @@ module Garnet::UI::Charts
     # (`0..width`, `0..height`), using a cached rounded-rect mesh so corners match the card border
     # cleanly with zero corner bleed and zero per-frame tessellation.
     def self.card_mesh(width : Float32, height : Float32, radius : Float32 = 10_f32) : Graphics::Mesh?
-      return nil unless width > 2 && height > 2
+      return unless width > 2 && height > 2
       key = {(width * 2_f32).round.to_i32, (height * 2_f32).round.to_i32, (radius * 2_f32).round.to_i32}
       mesh = @@cache_lock.synchronize { @@card_mesh_cache[key]? }
       unless mesh
         built = P.round_rect(0.5, 0.5, width - 1.0, height - 1.0, radius.to_f64).tessellation(Vector::FillRule::NonZero, 0.1)
-        return nil unless built
+        return unless built
         pos = built.positions
         inv_w = 1_f32 / width
         inv_h = 1_f32 / height
@@ -570,6 +570,21 @@ module Garnet::UI::Charts
         canvas.translate(x.to_f32, y.to_f32)
         canvas.draw(drw)
       end
+    end
+
+    def self.paint_wrapped_text_shadowed(
+      canvas : Graphics::Recorder,
+      text : String,
+      x : Float64,
+      y : Float64,
+      max_width : Float32,
+      family : Text::FontFamily,
+      size : Float32,
+      color : Garnet::Color,
+      shadow : Garnet::Color,
+    ) : Nil
+      paint_wrapped_text(canvas, text, x + 0.5, y + 1.0, max_width, family, size, shadow)
+      paint_wrapped_text(canvas, text, x, y, max_width, family, size, color)
     end
 
     def self.nice_ceiling(value : Float64) : Float64

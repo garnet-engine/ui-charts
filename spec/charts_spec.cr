@@ -39,6 +39,43 @@ describe Garnet::UI::Charts do
     end
   end
 
+  it "lays out and draws HeatmapChart with rolling time window and hover popover" do
+    family = chart_test_font
+    pal = C::Palette.dark
+    now_ms = 1_700_000_060_000_i64
+    chart = C::HeatmapChart.new(
+      "Request duration distribution",
+      family,
+      unit: " ms",
+      right_label: "http.server.request.duration μ 42.0 ms",
+      palette: pal,
+      test_id: "latency-heatmap",
+    )
+    cols = [
+      C::HeatmapColumn.new(now_ms - 40_000_i64, [2_u64, 5_u64, 3_u64, 1_u64], "38.0 ms"),
+      C::HeatmapColumn.new(now_ms - 20_000_i64, [1_u64, 8_u64, 6_u64, 2_u64], "51.0 ms"),
+      C::HeatmapColumn.new(now_ms, [3_u64, 4_u64, 2_u64, 0_u64], "29.0 ms"),
+    ]
+    chart.update(cols, [10.0, 50.0, 250.0], window_ms: 60_000_i64, window_end_ms: now_ms)
+
+    root = Garnet::UI::Root.new(chart.entity)
+    router = Garnet::UI::Router.new
+    begin
+      frame = root.layout(600_f32, 196_f32)
+      base_ops = count_ops(frame.drawing)
+      base_ops.should be > 5
+
+      # Hover over middle column (~x=400, y=100) to trigger bucket highlight + HoverPopover
+      router.present(frame)
+      router.move(400_f32, 100_f32)
+      frame2 = root.layout(600_f32, 196_f32)
+      count_ops(frame2.drawing).should be > base_ops
+    ensure
+      router.close
+      root.close
+    end
+  end
+
   it "lays out and draws StackedBarChart, HistogramChart, SwimlaneChart, TopologyGrid, and MetricCard" do
     family = chart_test_font
     pal = C::Palette.dark
@@ -124,7 +161,6 @@ describe Garnet::UI::Charts do
 
   it "dispatches HistogramChart#on_select_ranked on ranked item click" do
     family = chart_test_font
-    pal = C::Palette.dark
     hist = C::HistogramChart.new("Allocations", family)
     selected : String? = nil
     hist.on_select_ranked { |item| selected = item.label }
@@ -157,8 +193,8 @@ describe Garnet::UI::Charts do
     topo = C::TopologyGrid.new("Contexts", family, auto_height: true, row_height: 150_f32)
     selected : String? = nil
     adjusted : Tuple(String, Int32)? = nil
-    topo.on_select { |g| selected = g.title }
-    topo.on_adjust { |g, delta| adjusted = {g.title, delta} }
+    topo.on_select { |group| selected = group.title }
+    topo.on_adjust { |group, delta| adjusted = {group.title, delta} }
     topo.update([
       C::TopologyGroup.new("workers", "Parallel", pal.violet, "4/4 thr · 8 fib", [
         C::TopologyNode.new("workers-0", pal.emerald, 0.25, "q:4"),
@@ -195,7 +231,7 @@ describe Garnet::UI::Charts do
     family = chart_test_font
     swim = C::SwimlaneChart.new("Timeline", family, window_ns: 1_000_000_000_u64)
     clicked : String? = nil
-    swim.on_select_span { |sp| clicked = sp.label }
+    swim.on_select_span { |span| clicked = span.label }
 
     base = 10_000_000_000_u64
     swim.update([
@@ -287,10 +323,9 @@ describe Garnet::UI::Charts do
       count_ops(frame.drawing).should be > 15
       router.present(frame)
       router.move(450_f32, 60_f32)
-      tip = overview.hover_tip
-      tip.should_not be_nil
-      C::HoverPopover.populate(popover, tip.not_nil!, sans: family, palette: pal, title_test_id: "test-hover-title")
-      pos = C::HoverPopover.position(container, tip.not_nil!)
+      tip = overview.hover_tip || fail "Expected an overview tooltip"
+      C::HoverPopover.populate(popover, tip, sans: family, palette: pal, title_test_id: "test-hover-title")
+      pos = C::HoverPopover.position(container, tip)
       pos[0].should be >= 8_f32
     ensure
       router.close
@@ -338,7 +373,7 @@ describe Garnet::UI::Charts do
 
     hdr = Garnet::UI::Widgets.panel(Garnet::UI::Style.new(layout: Garnet::Layout::Style.new(direction: :column, shrink: 0_f32)))
     clicked_col = -1
-    C::PinnedTable.populate_header(hdr, cols, sort_col: 0, sort_asc: true, font: family, palette: pal) { |c| clicked_col = c }
+    C::PinnedTable.populate_header(hdr, cols, sort_col: 0, sort_asc: true, font: family, palette: pal) { |column| clicked_col = column }
     scroll = C::PinnedTable.rows_scroll_view(max_height: 120_f32)
 
     container = Garnet::UI.build(family) do |gui|
@@ -360,9 +395,7 @@ describe Garnet::UI::Charts do
       router.move(120_f32, 60_f32)
       frame = root.layout(700_f32, 340_f32)
       router.present(frame)
-      tip = flame.hover_tip
-      tip.should_not be_nil
-      t = tip.not_nil!
+      t = flame.hover_tip || fail "Expected a flame timeline tooltip"
       t.subtitle.should eq("5.0 ms")
       t.rows.map(&.label).should eq(["Track", "Duration", "Outgoing flows"])
       t.rows.last.line_swatch.should be_true

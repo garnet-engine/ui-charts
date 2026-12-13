@@ -5,3 +5,5 @@
 *.dwarf
 *.dSYM
 .DS_Store
+
+/shard.lock
