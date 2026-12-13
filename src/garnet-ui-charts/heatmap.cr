@@ -118,87 +118,81 @@ module Garnet::UI::Charts
 
     private def wire_hover : Nil
       state = @entity[Interactive].state
-      state.on(:pointer_down) do |event|
-        next unless @on_range_select
-        win_ms, use_time_x, _, _ = time_window(@columns)
-        next unless use_time_x && win_ms > 0
-        if pt = event.local_position
-          w = @last_width > 24_f32 ? @last_width : 240_f32
-          plot_l = 2_f32
-          plot_r = {w - 2_f32, plot_l + 10_f32}.max
-          cx = pt[0].clamp(plot_l, plot_r)
-          @dragging = true
-          @drag_start_x = cx
-          @drag_current_x = cx
-          @on_drag_change.try &.call(true)
-          @revision &+= 1
-        end
-      end
-      state.on(:pointer_move) do |event|
-        if pt = event.local_position
-          if @dragging && @on_range_select
-            w = @last_width > 24_f32 ? @last_width : 240_f32
-            plot_l = 2_f32
-            plot_r = {w - 2_f32, plot_l + 10_f32}.max
-            cx = pt[0].clamp(plot_l, plot_r)
-            if @drag_current_x != cx
-              @drag_current_x = cx
-              @revision &+= 1
-            end
-          else
-            pos = {pt[0], pt[1]}
-            if @hover_pos != pos
-              @hover_pos = pos
-              @revision &+= 1
-            end
-          end
-        end
-      end
-      state.on(:pointer_up) do |event|
-        next unless @dragging
-        @dragging = false
-        sx = @drag_start_x
-        ex = if pt = event.local_position
-               w = @last_width > 24_f32 ? @last_width : 240_f32
-               pt[0].clamp(2_f32, {w - 2_f32, 12_f32}.max)
-             else
-               @drag_current_x
-             end
-        @drag_start_x = nil
-        @drag_current_x = nil
-        @on_drag_change.try &.call(false)
-        @revision &+= 1
+      state.on(:pointer_down) { |event| handle_pointer_down(event) }
+      state.on(:pointer_move) { |event| handle_pointer_move(event) }
+      state.on(:pointer_up) { |event| handle_pointer_up(event) }
+      state.on(:pointer_cancel) { |_event| cancel_drag }
+      state.on(:hover_leave) { |_event| clear_hover }
+    end
 
-        if (cb = @on_range_select) && sx && ex && (ex - sx).abs >= 6_f32 && @last_width > 24_f32
-          win_ms, use_time_x, start_ts, end_ts = time_window(@columns)
-          if use_time_x && win_ms > 0
-            plot_l = 2.0
-            pw = {@last_width.to_f64 - 4.0, 10.0}.max
-            x0, x1 = sx <= ex ? {sx, ex} : {ex, sx}
-            t0 = TimeSeriesChart.unproject_x(x0, start_ts, win_ms, plot_l, pw)
-            t1 = TimeSeriesChart.unproject_x(x1, start_ts, win_ms, plot_l, pw)
-            t1 = {t1, end_ts}.min
-            if t1 > t0
-              event.defer { cb.call(t0, t1) }
-            end
-          end
+    private def clamp_plot_x(x : Float32) : Float32
+      width = @last_width > 24_f32 ? @last_width : 240_f32
+      x.clamp(2_f32, {width - 2_f32, 12_f32}.max)
+    end
+
+    private def handle_pointer_down(event : Event) : Nil
+      return unless @on_range_select
+      win_ms, use_time_x, _, _ = time_window(@columns)
+      return unless use_time_x && win_ms > 0
+      return unless pt = event.local_position
+      cx = clamp_plot_x(pt[0])
+      @dragging = true
+      @drag_start_x = cx
+      @drag_current_x = cx
+      @on_drag_change.try &.call(true)
+      @revision &+= 1
+    end
+
+    private def handle_pointer_move(event : Event) : Nil
+      return unless pt = event.local_position
+      if @dragging && @on_range_select
+        cx = clamp_plot_x(pt[0])
+        if @drag_current_x != cx
+          @drag_current_x = cx
+          @revision &+= 1
         end
-      end
-      state.on(:pointer_cancel) do |_event|
-        if @dragging
-          @dragging = false
-          @drag_start_x = nil
-          @drag_current_x = nil
-          @on_drag_change.try &.call(false)
+      else
+        pos = {pt[0], pt[1]}
+        if @hover_pos != pos
+          @hover_pos = pos
           @revision &+= 1
         end
       end
-      state.on(:hover_leave) do |_event|
-        if @hover_pos
-          @hover_pos = nil
-          @revision &+= 1
-        end
-      end
+    end
+
+    private def handle_pointer_up(event : Event) : Nil
+      return unless @dragging
+      sx = @drag_start_x
+      ex = event.local_position.try { |pos| clamp_plot_x(pos[0]) } || @drag_current_x
+      cancel_drag
+      emit_range_selection(event, sx, ex)
+    end
+
+    private def emit_range_selection(event : Event, sx : Float32?, ex : Float32?) : Nil
+      return unless (cb = @on_range_select) && sx && ex
+      return unless (ex - sx).abs >= 6_f32 && @last_width > 24_f32
+      win_ms, use_time_x, start_ts, end_ts = time_window(@columns)
+      return unless use_time_x && win_ms > 0
+      pw = {@last_width.to_f64 - 4.0, 10.0}.max
+      x0, x1 = sx <= ex ? {sx, ex} : {ex, sx}
+      t0 = TimeSeriesChart.unproject_x(x0, start_ts, win_ms, 2.0, pw)
+      t1 = {TimeSeriesChart.unproject_x(x1, start_ts, win_ms, 2.0, pw), end_ts}.min
+      event.defer { cb.call(t0, t1) } if t1 > t0
+    end
+
+    private def cancel_drag : Nil
+      return unless @dragging
+      @dragging = false
+      @drag_start_x = nil
+      @drag_current_x = nil
+      @on_drag_change.try &.call(false)
+      @revision &+= 1
+    end
+
+    private def clear_hover : Nil
+      return unless @hover_pos
+      @hover_pos = nil
+      @revision &+= 1
     end
 
     private def paint(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
