@@ -22,6 +22,8 @@ module Garnet::UI::Charts
     getter palette : Palette
     getter backdrop_fade : GradientFade?
     getter backdrop_blur : Graphics::BackdropBlur?
+    property on_range_select : Proc(Int64, Int64, Nil)? = nil
+    property on_drag_change : Proc(Bool, Nil)? = nil
 
     @family : Text::FontFamily
     @sans : Text::FontFamily
@@ -32,6 +34,10 @@ module Garnet::UI::Charts
     @window_end_ms : Int64? = nil
     @end_label : String = "now"
     @hover_pos : Tuple(Float32, Float32)? = nil
+    @dragging : Bool = false
+    @drag_start_x : Float32? = nil
+    @drag_current_x : Float32? = nil
+    @last_width : Float32 = 0_f32
     @revision : UInt64 = 1_u64
     @cache = PaintHelpers::DrawingCache.new
 
@@ -48,6 +54,8 @@ module Garnet::UI::Charts
       @palette : Palette = Palette.dark,
       @backdrop_fade : GradientFade? = TimeSeriesChart::DEFAULT_AXIS_FADE,
       @backdrop_blur : Graphics::BackdropBlur? = TimeSeriesChart::DEFAULT_AXIS_BLUR,
+      @on_range_select : Proc(Int64, Int64, Nil)? = nil,
+      @on_drag_change : Proc(Bool, Nil)? = nil,
       height : Float32 = 190_f32,
       test_id : String? = nil,
     )
@@ -59,6 +67,9 @@ module Garnet::UI::Charts
         clip: true
       ))
       @entity << Interactive.new
+      if @on_range_select
+        @entity << CursorHint.new(hover: CursorShape::Crosshair, drag: CursorShape::Crosshair)
+      end
       @entity << Semantics.new(:image, @title, test_id: test_id)
       @entity << ContentPaint.new { |canvas, width, paint_height| paint(canvas, width, paint_height) }
       wire_hover
@@ -107,13 +118,79 @@ module Garnet::UI::Charts
 
     private def wire_hover : Nil
       state = @entity[Interactive].state
+      state.on(:pointer_down) do |event|
+        next unless @on_range_select
+        win_ms, use_time_x, _, _ = time_window(@columns)
+        next unless use_time_x && win_ms > 0
+        if pt = event.local_position
+          w = @last_width > 24_f32 ? @last_width : 240_f32
+          plot_l = 2_f32
+          plot_r = {w - 2_f32, plot_l + 10_f32}.max
+          cx = pt[0].clamp(plot_l, plot_r)
+          @dragging = true
+          @drag_start_x = cx
+          @drag_current_x = cx
+          @on_drag_change.try &.call(true)
+          @revision &+= 1
+        end
+      end
       state.on(:pointer_move) do |event|
         if pt = event.local_position
-          pos = {pt[0], pt[1]}
-          if @hover_pos != pos
-            @hover_pos = pos
-            @revision &+= 1
+          if @dragging && @on_range_select
+            w = @last_width > 24_f32 ? @last_width : 240_f32
+            plot_l = 2_f32
+            plot_r = {w - 2_f32, plot_l + 10_f32}.max
+            cx = pt[0].clamp(plot_l, plot_r)
+            if @drag_current_x != cx
+              @drag_current_x = cx
+              @revision &+= 1
+            end
+          else
+            pos = {pt[0], pt[1]}
+            if @hover_pos != pos
+              @hover_pos = pos
+              @revision &+= 1
+            end
           end
+        end
+      end
+      state.on(:pointer_up) do |event|
+        next unless @dragging
+        @dragging = false
+        sx = @drag_start_x
+        ex = if pt = event.local_position
+               w = @last_width > 24_f32 ? @last_width : 240_f32
+               pt[0].clamp(2_f32, {w - 2_f32, 12_f32}.max)
+             else
+               @drag_current_x
+             end
+        @drag_start_x = nil
+        @drag_current_x = nil
+        @on_drag_change.try &.call(false)
+        @revision &+= 1
+
+        if (cb = @on_range_select) && sx && ex && (ex - sx).abs >= 6_f32 && @last_width > 24_f32
+          win_ms, use_time_x, start_ts, end_ts = time_window(@columns)
+          if use_time_x && win_ms > 0
+            plot_l = 2.0
+            pw = {@last_width.to_f64 - 4.0, 10.0}.max
+            x0, x1 = sx <= ex ? {sx, ex} : {ex, sx}
+            t0 = TimeSeriesChart.unproject_x(x0, start_ts, win_ms, plot_l, pw)
+            t1 = TimeSeriesChart.unproject_x(x1, start_ts, win_ms, plot_l, pw)
+            t1 = {t1, end_ts}.min
+            if t1 > t0
+              event.defer { cb.call(t0, t1) }
+            end
+          end
+        end
+      end
+      state.on(:pointer_cancel) do |_event|
+        if @dragging
+          @dragging = false
+          @drag_start_x = nil
+          @drag_current_x = nil
+          @on_drag_change.try &.call(false)
+          @revision &+= 1
         end
       end
       state.on(:hover_leave) do |_event|
@@ -131,6 +208,7 @@ module Garnet::UI::Charts
     end
 
     private def paint_uncached(canvas : Graphics::Recorder, width : Float32, height : Float32) : Nil
+      @last_width = width
       w = width.to_f64
       h = height.to_f64
       return unless w > 24 && h > 24
@@ -179,7 +257,26 @@ module Garnet::UI::Charts
         return
       end
 
-      draw_cell_tip(canvas, h, plot_l, plot_r, pad_t, bounds, use_time_x, end_ts, hovered)
+      if @dragging && (sx = @drag_start_x) && (ex = @drag_current_x) && (ex - sx).abs >= 3_f32
+        draw_range_selection(canvas, shadow, sx, ex, plot_l, pw, pad_t, ph, win_ms, use_time_x, start_ts)
+      else
+        draw_cell_tip(canvas, h, plot_l, plot_r, pad_t, bounds, use_time_x, end_ts, hovered)
+      end
+    end
+
+    private def draw_range_selection(canvas, shadow, sx : Float32, ex : Float32, plot_l : Float64, pw : Float64, pad_t : Float64, ph : Float64, win_ms : Int64, use_time_x : Bool, start_ts : Int64) : Nil
+      x0, x1 = sx <= ex ? {sx.to_f64, ex.to_f64} : {ex.to_f64, sx.to_f64}
+      sel_w = x1 - x0
+      return if sel_w < 2.0
+      PaintHelpers.fill_rect(canvas, x0, pad_t, sel_w, ph, @accent.with_alpha(0.18_f32))
+      PaintHelpers.fill_rect(canvas, x0, pad_t, 1.5, ph, @accent.with_alpha(0.85_f32))
+      PaintHelpers.fill_rect(canvas, x1 - 1.5, pad_t, 1.5, ph, @accent.with_alpha(0.85_f32))
+      if use_time_x && win_ms > 0 && sel_w >= 28.0
+        t0 = TimeSeriesChart.unproject_x(x0.to_f32, start_ts, win_ms, plot_l, pw)
+        t1 = TimeSeriesChart.unproject_x(x1.to_f32, start_ts, win_ms, plot_l, pw)
+        span_lbl = PaintHelpers.format_window_ms({t1 - t0, 1_i64}.max)
+        PaintHelpers.paint_text_centered_shadowed(canvas, span_lbl, x0 + sel_w * 0.5, pad_t + 8.0, @mono, 10.0_f32, @palette.text, shadow)
+      end
     end
 
     private def draw_cell_tip(canvas, h, plot_l, plot_r, pad_t, bounds, use_time_x, end_ts, hovered) : Nil
